@@ -197,6 +197,19 @@ async def health():
     return {"status": "ok", "service": "TradeBuddy API"}
 
 
+def _client_ip(request: Request) -> str:
+    """IP real del cliente. En Render, uvicorn corre detrás de un proxy: sin leer
+    X-Forwarded-For, request.client.host es la IP del balanceador y TODOS los
+    usuarios compartían el mismo límite de 30 mensajes/min."""
+    cf = request.headers.get("cf-connecting-ip") or request.headers.get("true-client-ip")
+    if cf:
+        return cf.strip()
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
 # ── Rate limit for /api/chat (per-IP, sliding window) ────────────────────────
 # Protects the Groq API budget from spam / scrapers.
 _chat_rate_limits: Dict[str, List[float]] = {}
@@ -238,7 +251,7 @@ def _allow_regime_request(client_ip: str) -> bool:
 @app.post("/api/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest, request: Request):
     # Rate limit: 30 requests / minute / IP (Groq cost protection)
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = _client_ip(request)
     if not _allow_chat_request(client_ip):
         raise HTTPException(status_code=429, detail="Too many requests. Please wait a moment.")
 
@@ -324,7 +337,7 @@ async def detect_regime(req: RegimeRequest, request: Request):
     Real HMM regime detection using trained Gaussian HMM.
     Fetches market data, builds features, trains/caches model, returns regime.
     """
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = _client_ip(request)
     if not _allow_regime_request(client_ip):
         raise HTTPException(status_code=429, detail="Too many requests. Please wait a moment.")
 
@@ -962,21 +975,27 @@ class PushTokenRequest(BaseModel):
 
 @app.post("/api/push-token")
 async def register_push_token(req: PushTokenRequest):
-    """Register / update an Expo push token for a user."""
+    """Register / update an Expo push token for a user.
+
+    Seguridad: los privilegios (vip / is_admin) NUNCA se toman del cliente.
+    Antes cualquiera podía mandar vip=true o el email del admin y recibir el
+    feed VIP, figurar como admin y hacer que el servidor enviara emails de
+    señales a cualquier dirección. Ahora solo se conservan los flags que ya
+    tenía el registro (asignados por /api/admin/toggle-vip, protegido con
+    X-Admin-Secret) y el email no se acepta desde la app.
+    """
     if not req.token.startswith("ExponentPushToken"):
         raise HTTPException(status_code=400, detail="Invalid Expo push token")
-    clean_email = (req.email or "").strip().lower()
-    is_admin    = clean_email == ADMIN_EMAIL
-    is_vip_email = clean_email in VIP_EMAILS   # server-side whitelist (persiste en código)
+    prev = _push_registry.get(req.user_id, {})
     _push_registry[req.user_id] = {
         "token": req.token,
-        "lang": req.lang,
-        "vip": bool(req.vip) or is_admin or is_vip_email,
-        "email": req.email or "",
-        "is_admin": is_admin,
+        "lang": (req.lang or "en")[:5],
+        "vip": bool(prev.get("vip", False)),
+        "email": prev.get("email", ""),
+        "is_admin": bool(prev.get("is_admin", False)),
     }
     _save_push_registry()   # persiste en Firestore
-    return {"ok": True, "registered_users": len(_push_registry)}
+    return {"ok": True}
 
 
 class VipToggleRequest(BaseModel):
@@ -1030,18 +1049,14 @@ async def admin_stats(admin_email: str):
 
 
 @app.get("/api/signals/list")
-async def signals_list(user_id: Optional[str] = None, email: Optional[str] = None, limit: int = 50):
-    """Return recent signals. Only VIP users get the full feed."""
+async def signals_list(user_id: Optional[str] = None, limit: int = 50):
+    """Return recent signals. Only users flagged VIP by the admin get the feed.
+    (Ya no se acepta un email por query string: era falsificable.)"""
     rec = _push_registry.get(user_id or "")
-    rec_email     = (rec.get("email", "") if rec else "").strip().lower()
-    direct_email  = (email or "").strip().lower()   # email enviado directo desde el frontend
-    is_vip = bool(
-        (rec and (rec.get("vip") or rec.get("is_admin")))
-        or rec_email    in VIP_EMAILS   # email en registry
-        or direct_email in VIP_EMAILS   # email enviado directo (sobrevive restart sin push token)
-    )
+    is_vip = bool(rec and (rec.get("vip") or rec.get("is_admin")))
     if not is_vip:
-        return {"vip": False, "count": len(_signals_history), "signals": []}
+        return {"vip": False, "signals": []}
+    limit = max(1, min(int(limit), 50))
     return {"vip": True, "count": len(_signals_history), "signals": _signals_history[:limit]}
 
 
