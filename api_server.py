@@ -261,6 +261,19 @@ REGIME_API_KEYS = regime_auth.load_keys()
 REGIME_REQUIRE_KEY = regime_auth.require_key()
 
 
+# ── Rate limit de las rutas publicas de escritura ────────────────────────────
+# Ver el comentario de cada uso: ninguna de estas rutas tiene autenticacion y
+# varias escriben en Firestore (capa gratuita: 20.000 escrituras/dia).
+_write_limiter = regime_auth.RateLimiter()
+
+
+def _limit_write(request: Request, nombre: str, por_minuto: int) -> None:
+    """Corta el pedido con 429 si esa IP se paso del tope para esa ruta."""
+    ip = request.client.host if request.client else "unknown"
+    if not _write_limiter.allow("%s:%s" % (nombre, ip), por_minuto):
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait a moment.")
+
+
 @app.post("/api/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest, request: Request):
     # Rate limit: 30 requests / minute / IP (Groq cost protection)
@@ -438,9 +451,44 @@ class CheckoutResponse(BaseModel):
     session_id: str
 
 
+# ⚠️⚠️ NO ACTIVAR STRIPE SIN LEER ESTO ⚠️⚠️
+#
+# Hoy este camino está INERTE: STRIPE_SECRET_KEY no está configurada en Render,
+# así que este endpoint devuelve 500 y la app móvil no lo llama nunca (su único
+# camino de pago es RevenueCat / Apple IAP). Verificado el 2026-11-30.
+#
+# Si alguien configura STRIPE_SECRET_KEY, se activan TRES problemas a la vez:
+#
+#   1. Este endpoint NO tiene autenticación. Cualquiera podría crear sesiones
+#      de checkout en la cuenta de Stripe. (Tiene rate limit de 10/min por IP,
+#      que acota el daño pero NO reemplaza la autenticación que falta.)
+#
+#   2. El webhook de abajo verifica la firma bien, pero sus manejadores están
+#      todos en TODO: no escribe el plan en ningún lado. Quien pague no recibe
+#      nada del servidor.
+#
+#   3. Y es peor que "no recibe nada": getUserPlan() en la app trata a
+#      RevenueCat como fuente de verdad y DEGRADA a starter cualquier plan que
+#      RevenueCat no confirme. RevenueCat no sabe nada de una compra por
+#      Stripe, así que el usuario pagaría y perdería el acceso.
+#
+# Además, para iOS, desbloquear funciones de la app con un pago fuera de las
+# compras integradas viola la Guideline 3.1.1. Stripe solo sería legítimo para
+# una versión WEB.
+#
+# ⇒ Antes de activarlo hay que: poner autenticación y rate limit acá,
+#   implementar los manejadores del webhook escribiendo el plan en Firestore, y
+#   resolver cómo convive con RevenueCat en getUserPlan(). Mientras eso no
+#   esté, dejar la llave SIN configurar.
 @app.post("/api/checkout", response_model=CheckoutResponse)
-async def create_checkout(req: CheckoutRequest):
-    """Create a Stripe Checkout session for plan upgrade."""
+async def create_checkout(req: CheckoutRequest, request: Request):
+    """Create a Stripe Checkout session for plan upgrade.
+
+    OJO: ver la advertencia de arriba antes de activar Stripe.
+    """
+    # El rate limit no reemplaza la autenticación que falta: solo acota el daño
+    # si alguien configura la llave sin hacer el resto del trabajo.
+    _limit_write(request, "checkout", 10)
     if not STRIPE_SECRET_KEY:
         raise HTTPException(status_code=500, detail="Stripe not configured")
 
@@ -998,8 +1046,10 @@ class PushTokenRequest(BaseModel):
 
 
 @app.post("/api/push-token")
-async def register_push_token(req: PushTokenRequest):
+async def register_push_token(req: PushTokenRequest, request: Request):
     """Register / update an Expo push token for a user."""
+    # Se registra una vez por arranque: 20/min es holgadisimo.
+    _limit_write(request, "push_token", 20)
     if not req.token.startswith("ExponentPushToken"):
         raise HTTPException(status_code=400, detail="Invalid Expo push token")
     clean_email = (req.email or "").strip().lower()
@@ -1089,7 +1139,9 @@ class TrackRequest(BaseModel):
 
 
 @app.post("/api/signal/track")
-async def track_signal(req: TrackRequest):
+async def track_signal(req: TrackRequest, request: Request):
+    # Una por señal que el usuario marca; 60/min no lo alcanza nunca.
+    _limit_write(request, "signal_track", 60)
     if req.action not in ("took", "passed"):
         raise HTTPException(status_code=400, detail="action must be 'took' or 'passed'")
     _signal_tracking.setdefault(req.user_id, {})[req.signal_id] = {
@@ -1112,8 +1164,10 @@ class ErrorReport(BaseModel):
 
 
 @app.post("/api/errors/report")
-async def report_error(req: ErrorReport):
+async def report_error(req: ErrorReport, request: Request):
     """Recibe errores del cliente y los guarda para revisión del admin."""
+    # Escribe en Firestore. Un bucle de crashes podria agotar la cuota diaria. errorReporter.js NO reencola ante un fallo, asi que un 429 descarta y listo.
+    _limit_write(request, "errors_report", 20)
     entry = {
         "ts": int(_time_module.time()),
         "message": req.message[:500],        # truncar para evitar abuse
@@ -1158,12 +1212,14 @@ class AlertsSyncRequest(BaseModel):
 
 
 @app.post("/api/alerts/sync")
-async def sync_alerts(req: AlertsSyncRequest):
+async def sync_alerts(req: AlertsSyncRequest, request: Request):
     """
     El frontend sincroniza su lista completa de alertas al backend.
     También registra el push token del usuario para poder enviar push aunque
     no esté en el registro VIP (cualquier plan con alertas lo tiene).
     """
+    # Escribe en Firestore. Se llama al cambiar las alertas, no en bucle.
+    _limit_write(request, "alerts_sync", 30)
     _alerts_registry[req.user_id] = [a.dict() for a in req.alerts if a.active]
 
     # Guardar push token en _alert_tokens (registro EXCLUSIVO para alertas de precio).
@@ -1759,8 +1815,10 @@ async def referral_create(req: ReferralCreateRequest):
 
 
 @app.post("/api/referral/validate")
-async def referral_validate(req: ReferralValidateRequest):
+async def referral_validate(req: ReferralValidateRequest, request: Request):
     """Check if a referral code is valid. Called before checkout."""
+    # Sin tope se podian probar codigos de referido a fuerza bruta.
+    _limit_write(request, "referral_validate", 20)
     code = _normalize_code(req.code)
     rec = _referral_codes.get(code)
     if not rec or not rec.get("active"):
@@ -1776,8 +1834,10 @@ async def referral_validate(req: ReferralValidateRequest):
 
 
 @app.post("/api/referral/convert")
-async def referral_convert(req: ReferralConvertRequest):
+async def referral_convert(req: ReferralConvertRequest, request: Request):
     """Record a successful conversion. Call after Stripe checkout completes."""
+    # Escribe conversiones de referidos.
+    _limit_write(request, "referral_convert", 20)
     code = _normalize_code(req.code)
     rec = _referral_codes.get(code)
     if not rec:
