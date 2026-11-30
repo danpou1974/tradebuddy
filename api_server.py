@@ -81,10 +81,22 @@ async def lifespan(application):
 app = FastAPI(title="TradeBuddy API", version="1.0.0", lifespan=lifespan)
 
 # CORS — allow mobile app and web preview
+#
+# allow_credentials estaba en True junto con allow_origins=["*"], que es una
+# combinación inválida según la especificación de CORS: un navegador no acepta
+# "Access-Control-Allow-Origin: *" con credenciales, así que Starlette termina
+# reflejando el Origin del pedido. El efecto es "cualquier sitio, con
+# credenciales".
+#
+# Esta API no usa cookies ni sesiones de navegador para autenticar (el admin va
+# por el header X-Admin-Secret y /api/regime por X-API-Key), así que no había un
+# agujero explotable hoy. Pero la configuración estaba mal y no hace falta:
+# ponerlo en False es estrictamente más seguro y no cambia nada para la app
+# móvil, porque React Native no está sujeto a CORS.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
