@@ -23,6 +23,7 @@ from hmm_engine import RegimeHMM, build_features
 from data_fetcher import BinanceFetcher, fetch_ticker_universal, fetch_all_timeframes_universal
 from signal_engine import scan_and_emit, debug_scan, WATCHLIST
 from expo_push import send_push_batch, build_signal_message
+import regime_auth
 
 # ── Firebase Admin (Firestore persistence) ────────────────────────────────────
 try:
@@ -194,7 +195,16 @@ REGLAS:
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "service": "TradeBuddy API"}
+    # Se informa CUANTAS llaves hay configuradas y si son obligatorias, nunca
+    # las llaves: alcanza para confirmar que la config tomo efecto en Render.
+    return {
+        "status": "ok",
+        "service": "TradeBuddy API",
+        "regime_auth": {
+            "keys_configured": len(REGIME_API_KEYS),
+            "require_key": REGIME_REQUIRE_KEY,
+        },
+    }
 
 
 # ── Rate limit for /api/chat (per-IP, sliding window) ────────────────────────
@@ -216,23 +226,27 @@ def _allow_chat_request(client_ip: str) -> bool:
     return True
 
 
-# ── Rate limit for /api/regime (per-IP) ──────────────────────────────────────
+# ── Autenticación y cuotas de /api/regime ────────────────────────────────────
 # Entrenar el HMM es la operación más cara del servidor: sin límite, una sola IP
-# podría saturarlo gratis. Mismo mecanismo de ventana deslizante que el chat.
-_regime_rate_limits: Dict[str, List[float]] = {}
-_REGIME_RATE_LIMIT_PER_MIN = 20
-
-
-def _allow_regime_request(client_ip: str) -> bool:
-    import time as _time_rl
-    now = _time_rl.time()
-    bucket = [t for t in _regime_rate_limits.get(client_ip, []) if now - t < _CHAT_RATE_WINDOW_SEC]
-    if len(bucket) >= _REGIME_RATE_LIMIT_PER_MIN:
-        _regime_rate_limits[client_ip] = bucket
-        return False
-    bucket.append(now)
-    _regime_rate_limits[client_ip] = bucket
-    return True
+# podría saturarlo gratis. La lógica vive en regime_auth.py, sin dependencias de
+# FastAPI, para poder testearla sin levantar el servidor (test_regime_auth.py,
+# 20 tests, corre con `python -m unittest test_regime_auth`).
+#
+# La llave es OPCIONAL por defecto, a propósito: la app que Apple está revisando
+# llama a /api/regime SIN header, y exigirla hoy tiraría Buddy Vision al
+# fallback local en silencio justo durante la revisión.
+#
+# Para CERRAR el endpoint, el día que haya una versión publicada de la app que
+# mande la llave: poner REGIME_REQUIRE_KEY=true en las variables de Render. No
+# hace falta tocar código.
+#
+# Variables de entorno:
+#   REGIME_API_KEYS     llaves válidas separadas por coma (generar con
+#                       `python regime_auth.py`)
+#   REGIME_REQUIRE_KEY  "true" exige llave; por defecto false
+_regime_limiter = regime_auth.RateLimiter()
+REGIME_API_KEYS = regime_auth.load_keys()
+REGIME_REQUIRE_KEY = regime_auth.require_key()
 
 
 @app.post("/api/chat", response_model=ChatResponse)
@@ -319,14 +333,25 @@ import time as _time
 
 
 @app.post("/api/regime", response_model=RegimeResponse)
-async def detect_regime(req: RegimeRequest, request: Request):
+async def detect_regime(
+    req: RegimeRequest,
+    request: Request,
+    x_api_key: Optional[str] = Header(default=None),
+):
     """
     Real HMM regime detection using trained Gaussian HMM.
     Fetches market data, builds features, trains/caches model, returns regime.
+
+    Autenticación: el header X-API-Key es opcional mientras
+    REGIME_REQUIRE_KEY sea false. Un cliente con llave válida obtiene su propia
+    cuota (120/min) en lugar de compartir el límite por IP (20/min).
     """
     client_ip = request.client.host if request.client else "unknown"
-    if not _allow_regime_request(client_ip):
-        raise HTTPException(status_code=429, detail="Too many requests. Please wait a moment.")
+    decision = regime_auth.authorize(
+        x_api_key, client_ip, REGIME_API_KEYS, REGIME_REQUIRE_KEY, _regime_limiter
+    )
+    if not decision.allowed:
+        raise HTTPException(status_code=decision.status, detail=decision.detail)
 
     cache_key = f"{req.symbol}_{req.timeframe}"
     now = _time.time()

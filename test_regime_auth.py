@@ -1,0 +1,180 @@
+"""
+Tests de regime_auth.py
+
+Corren con la librería estándar, sin instalar nada:
+    python -m unittest test_regime_auth -v
+
+El caso más importante es el primero: el endpoint NO se puede cerrar hoy,
+porque la app que Apple está revisando llama sin header y Buddy Vision se
+caería al fallback local en silencio durante la revisión.
+"""
+
+import unittest
+
+from regime_auth import (
+    LIMIT_ANONYMOUS,
+    LIMIT_KEYED,
+    Decision,
+    RateLimiter,
+    authorize,
+    generate_key,
+    is_valid_key,
+    key_fingerprint,
+    load_keys,
+    require_key,
+)
+
+LLAVE = "tbk_llave_de_prueba_123"
+OTRA = "tbk_otra_llave_456"
+
+
+def _auth(api_key=None, ip="1.2.3.4", keys=None, must=False, limiter=None, now=None):
+    return authorize(
+        api_key,
+        ip,
+        keys if keys is not None else {LLAVE},
+        must,
+        limiter or RateLimiter(),
+        now=now,
+    )
+
+
+class ModoAbierto(unittest.TestCase):
+    """Por defecto el endpoint sigue abierto: la app en revisión no manda llave."""
+
+    def test_sin_llave_pasa_cuando_no_es_obligatoria(self):
+        d = _auth(api_key=None, must=False)
+        self.assertTrue(d.allowed)
+        self.assertFalse(d.keyed)
+        self.assertEqual(d.limit, LIMIT_ANONYMOUS)
+        self.assertEqual(d.bucket, "ip:1.2.3.4")
+
+    def test_una_llave_invalida_se_rechaza_igual_con_el_endpoint_abierto(self):
+        # Mandar una llave equivocada es un error del cliente, no un anónimo.
+        d = _auth(api_key="tbk_cualquier_cosa", must=False)
+        self.assertFalse(d.allowed)
+        self.assertEqual(d.status, 403)
+
+    def test_llave_valida_obtiene_su_propia_cuota_mas_alta(self):
+        d = _auth(api_key=LLAVE, must=False)
+        self.assertTrue(d.allowed)
+        self.assertTrue(d.keyed)
+        self.assertEqual(d.limit, LIMIT_KEYED)
+        self.assertTrue(d.bucket.startswith("key:"))
+
+
+class ModoCerrado(unittest.TestCase):
+    """Lo que pasa el día que se ponga REGIME_REQUIRE_KEY=true en Render."""
+
+    def test_sin_llave_devuelve_401(self):
+        d = _auth(api_key=None, must=True)
+        self.assertFalse(d.allowed)
+        self.assertEqual(d.status, 401)
+        self.assertIn("required", d.detail)
+
+    def test_con_llave_valida_pasa(self):
+        d = _auth(api_key=LLAVE, must=True)
+        self.assertTrue(d.allowed)
+        self.assertTrue(d.keyed)
+
+    def test_con_llave_invalida_devuelve_403_no_401(self):
+        d = _auth(api_key="tbk_mal", must=True)
+        self.assertEqual(d.status, 403)
+
+
+class Cuotas(unittest.TestCase):
+    def test_un_anonimo_se_corta_en_el_limite_anonimo(self):
+        lim = RateLimiter()
+        for i in range(LIMIT_ANONYMOUS):
+            self.assertTrue(_auth(limiter=lim, now=1000.0).allowed, f"pedido {i}")
+        d = _auth(limiter=lim, now=1000.0)
+        self.assertFalse(d.allowed)
+        self.assertEqual(d.status, 429)
+
+    def test_el_cliente_con_llave_sigue_pasando_cuando_su_ip_ya_se_agoto(self):
+        # Este es el punto de darle bucket propio: el bot no tiene que pelear
+        # con los usuarios de la app que compartan NAT.
+        lim = RateLimiter()
+        for _ in range(LIMIT_ANONYMOUS):
+            _auth(limiter=lim, now=1000.0)
+        self.assertFalse(_auth(limiter=lim, now=1000.0).allowed)
+        self.assertTrue(_auth(api_key=LLAVE, limiter=lim, now=1000.0).allowed)
+
+    def test_dos_llaves_distintas_no_comparten_cuota(self):
+        lim = RateLimiter()
+        keys = {LLAVE, OTRA}
+        for _ in range(LIMIT_KEYED):
+            _auth(api_key=LLAVE, keys=keys, limiter=lim, now=1000.0)
+        self.assertFalse(_auth(api_key=LLAVE, keys=keys, limiter=lim, now=1000.0).allowed)
+        self.assertTrue(_auth(api_key=OTRA, keys=keys, limiter=lim, now=1000.0).allowed)
+
+    def test_dos_ip_distintas_no_comparten_cuota(self):
+        lim = RateLimiter()
+        for _ in range(LIMIT_ANONYMOUS):
+            _auth(ip="1.1.1.1", limiter=lim, now=1000.0)
+        self.assertFalse(_auth(ip="1.1.1.1", limiter=lim, now=1000.0).allowed)
+        self.assertTrue(_auth(ip="2.2.2.2", limiter=lim, now=1000.0).allowed)
+
+    def test_la_ventana_se_libera_al_pasar_el_minuto(self):
+        lim = RateLimiter()
+        for _ in range(LIMIT_ANONYMOUS):
+            _auth(limiter=lim, now=1000.0)
+        self.assertFalse(_auth(limiter=lim, now=1000.0).allowed)
+        self.assertTrue(_auth(limiter=lim, now=1061.0).allowed)
+
+    def test_usage_cuenta_lo_consumido_en_la_ventana(self):
+        lim = RateLimiter()
+        for _ in range(3):
+            lim.allow("ip:9.9.9.9", 10, now=500.0)
+        self.assertEqual(lim.usage("ip:9.9.9.9", now=500.0), 3)
+        self.assertEqual(lim.usage("ip:9.9.9.9", now=600.0), 0)
+
+
+class Llaves(unittest.TestCase):
+    def test_is_valid_key_rechaza_vacios_y_conjunto_vacio(self):
+        self.assertFalse(is_valid_key(None, {LLAVE}))
+        self.assertFalse(is_valid_key("", {LLAVE}))
+        self.assertFalse(is_valid_key(LLAVE, set()))
+
+    def test_is_valid_key_no_acepta_prefijos_ni_sufijos(self):
+        self.assertFalse(is_valid_key(LLAVE[:-1], {LLAVE}))
+        self.assertFalse(is_valid_key(LLAVE + "x", {LLAVE}))
+        self.assertTrue(is_valid_key(LLAVE, {LLAVE}))
+
+    def test_la_huella_no_revela_la_llave_y_es_estable(self):
+        h = key_fingerprint(LLAVE)
+        self.assertEqual(h, key_fingerprint(LLAVE))
+        self.assertNotIn(LLAVE, h)
+        self.assertNotEqual(h, key_fingerprint(OTRA))
+        self.assertEqual(len(h), 16)
+
+    def test_generate_key_da_llaves_distintas_y_con_prefijo(self):
+        a, b = generate_key(), generate_key()
+        self.assertNotEqual(a, b)
+        self.assertTrue(a.startswith("tbk_"))
+        self.assertGreater(len(a), 20)
+
+
+class Entorno(unittest.TestCase):
+    def test_load_keys_parsea_lista_separada_por_coma(self):
+        self.assertEqual(load_keys("a, b ,c"), {"a", "b", "c"})
+
+    def test_load_keys_ignora_vacios_y_espacios(self):
+        self.assertEqual(load_keys(" , , "), set())
+        self.assertEqual(load_keys(""), set())
+
+    def test_require_key_es_false_por_defecto(self):
+        # Clave: el default NO puede cerrar el endpoint, o se rompe la app que
+        # Apple está revisando.
+        self.assertFalse(require_key(""))
+        self.assertFalse(require_key("false"))
+        self.assertFalse(require_key("0"))
+        self.assertFalse(require_key("cualquier cosa"))
+
+    def test_require_key_acepta_las_formas_afirmativas(self):
+        for v in ("true", "TRUE", "1", "yes", "si", " True "):
+            self.assertTrue(require_key(v), v)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
