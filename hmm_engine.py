@@ -116,10 +116,17 @@ def evaluate_states(X, min_s=3, max_s=7):
             m  = _train_hmm(X, n)
             ll = m.score(X)
             T, d = X.shape
-            k = n*d + n*d*d + n*(n-1) + (n-1)
+            # Parámetros libres: medias (n*d) + covarianzas DIAGONALES (n*d, no
+            # n*d*d: _train_hmm usa covariance_type="diag") + transmat + startprob.
+            k = n*d + n*d + n*(n-1) + (n-1)
+            # score() de hmmlearn devuelve la log-verosimilitud TOTAL, ya sumada
+            # sobre las T muestras. Multiplicarla otra vez por T inflaba ese
+            # término ~200 veces y dejaba la penalización por complejidad
+            # insignificante, así que el mínimo caía SIEMPRE en el máximo de
+            # estados y la selección automática no seleccionaba nada.
             rows.append({"n_states": n, "log_lik": round(ll, 4),
-                         "aic": round(-2*ll*T + 2*k, 2),
-                         "bic": round(-2*ll*T + k*np.log(T), 2)})
+                         "aic": round(-2*ll + 2*k, 2),
+                         "bic": round(-2*ll + k*np.log(T), 2)})
         except Exception as e:
             print(f"  [WARN] n={n}: {e}")
     return pd.DataFrame(rows)
