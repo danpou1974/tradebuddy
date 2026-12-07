@@ -384,17 +384,26 @@ async def detect_regime(
     try:
         # Fetch OHLCV data — solo el timeframe pedido (evita 4 fetches innecesarios
         # por request y habilita el semanal, que no está en los TF por defecto)
+        # En un hilo aparte: usa requests.get() + time.sleep(), los dos
+        # bloqueantes. En el event loop congelaba el servidor entero.
+        loop = asyncio.get_event_loop()
         df = None
         try:
-            data = fetch_all_timeframes_universal(req.symbol, [req.timeframe])
+            data = await loop.run_in_executor(
+                None, fetch_all_timeframes_universal, req.symbol, [req.timeframe]
+            )
             df = data.get(req.timeframe)
         except Exception as e:
             print(f"Data fetch error for {req.symbol}: {e}")
 
-        if df is None or len(df) < 60:
+        # Hacen falta 70, no 60: build_features descarta 20 filas por el
+        # rolling(20) de volatilidad, y RegimeHMM.fit exige 50 filas de
+        # features. Con 60-69 velas el chequeo pasaba y despues reventaba el
+        # fit, devolviendo un 500 con el mensaje interno en vez de este 400.
+        if df is None or len(df) < 70:
             raise HTTPException(
                 status_code=400,
-                detail=f"Insufficient data for {req.symbol} ({req.timeframe}). Need 60+ candles."
+                detail=f"Insufficient data for {req.symbol} ({req.timeframe}). Need 70+ candles."
             )
 
         # Check cache (reuse model if < 15 min old)
@@ -402,13 +411,20 @@ async def detect_regime(
         if cached and (now - cached[1]) < 900:
             model = cached[0]
         else:
-            # Train new model
-            model = RegimeHMM(n_states=7)
-            model.fit(df, auto_select=False)
+            # Entrenar el HMM son ~4,3 s de CPU pura (KMeans + 300 iteraciones
+            # de EM). En el event loop, cada pedido congelaba el proceso
+            # completo para todos los demas usuarios.
+            def _entrenar():
+                m = RegimeHMM(n_states=7)
+                m.fit(df, auto_select=False)
+                return m
+
+            model = await loop.run_in_executor(None, _entrenar)
             _hmm_cache[cache_key] = (model, now)
 
-        # Get current regime
-        info = model.current_regime(df)
+        # current_regime vuelve a correr predict() sobre todo el DataFrame:
+        # tambien fuera del event loop.
+        info = await loop.run_in_executor(None, model.current_regime, df)
 
         # Get latest feature values for the app
         feat = build_features(df)
