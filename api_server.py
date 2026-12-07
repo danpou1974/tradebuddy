@@ -1086,7 +1086,11 @@ async def register_push_token(req: PushTokenRequest, request: Request):
     _push_registry[req.user_id] = {
         "token": req.token,
         "lang": req.lang,
-        "vip": bool(req.vip) or is_admin or is_vip_email,
+        # NO se mira req.vip: lo manda el CLIENTE en un POST sin autenticar,
+        # asi que cualquiera podia registrarse como VIP y despues leer el feed
+        # completo en /api/signals/list. El VIP solo puede salir de la lista
+        # del servidor o de ser admin.
+        "vip": is_admin or is_vip_email,
         "email": req.email or "",
         "is_admin": is_admin,
     }
@@ -1153,7 +1157,10 @@ async def signals_list(user_id: Optional[str] = None, email: Optional[str] = Non
     is_vip = bool(
         (rec and (rec.get("vip") or rec.get("is_admin")))
         or rec_email    in VIP_EMAILS   # email en registry
-        or direct_email in VIP_EMAILS   # email enviado directo (sobrevive restart sin push token)
+        # El email directo se acepta SOLO si esta en la lista del servidor:
+        # no concede nada por si mismo, es una via de recuperacion tras un
+        # reinicio que vacia el registro en memoria.
+        or direct_email in VIP_EMAILS
     )
     if not is_vip:
         return {"vip": False, "count": len(_signals_history), "signals": []}
