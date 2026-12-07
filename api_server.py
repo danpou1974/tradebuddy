@@ -987,6 +987,12 @@ def _load_alerts_registry() -> Dict[str, List[Dict]]:
         if doc.exists:
             data = doc.to_dict()
             reg = data.get("registry", {})
+            # Los tokens se guardan en el mismo documento: sin ellos las
+            # alertas vuelven pero no hay a quien notificar.
+            toks = data.get("tokens", {})
+            if isinstance(toks, dict) and toks:
+                _alert_tokens.update(toks)
+                print(f"[firestore] {len(toks)} push token(s) de alertas cargados")
             if isinstance(reg, dict) and reg:
                 total = sum(len(v) for v in reg.values())
                 print(f"[firestore] {total} alerta(s) de precio cargadas para {len(reg)} usuario(s)")
@@ -1003,6 +1009,10 @@ def _save_alerts_registry() -> None:
     try:
         db.collection("vip_signals").document(_ALERTS_REGISTRY_DOC).set({
             "registry": _alerts_registry,
+            # Los tokens vivian SOLO en memoria: tras cada reinicio de Render
+            # las alertas volvian y los tokens no, asi que no habia a quien
+            # avisarle. Van en el mismo documento.
+            "tokens": _alert_tokens,
             "updated_at": admin_firestore.SERVER_TIMESTAMP,
         })
     except Exception as e:
@@ -1029,11 +1039,13 @@ def _firestore_remove_triggered_alerts(user_id: str, remaining: List[Dict]) -> N
 _signals_history: List[Dict] = []
 _save_signals_cache(_signals_history)
 _push_registry:   Dict[str, Dict] = _load_push_registry() # carga al iniciar — SOLO VIP signals
+# OJO con el orden: _load_alerts_registry() rellena _alert_tokens, asi que
+# el diccionario tiene que existir ANTES de llamarla.
+_alert_tokens:    Dict[str, str] = {}   # user_id -> ExponentPushToken
 _alerts_registry: Dict[str, List[Dict]] = _load_alerts_registry()  # carga al iniciar
 # Tokens para alertas de precio — SEPARADO de _push_registry para no mezclar VIP con no-VIP.
 # Cualquier usuario con plan pro/trader/elite puede tener alertas.
 # Las señales VIP NUNCA usan este dict — solo check_and_send_price_alerts().
-_alert_tokens:    Dict[str, str] = {}   # user_id -> ExponentPushToken
 # user_id -> signal_id -> {"action": "took"|"passed", "ts": ...}
 _signal_tracking: Dict[str, Dict[str, Dict]] = {}
 # Error log (últimos 200 errores)
@@ -1315,12 +1327,15 @@ async def check_and_send_price_alerts(prices: Dict[str, float]) -> Dict:
 
             if hit:
                 total_triggered += 1
-                # Solo enviar push si el usuario tiene token registrado
+                # Una alerta solo se CONSUME si el aviso salio de verdad. Antes
+                # se descartaba igual sin token o con el push fallado, asi que
+                # el usuario perdia la alerta que configuro sin recibir nada.
+                entregada = False
                 if push_token:
                     arrow = "📈" if condition == "above" else "📉"
                     verb  = "superó" if condition == "above" else "cayó bajo"
                     try:
-                        await send_push_batch(
+                        res = await send_push_batch(
                             tokens=[push_token],
                             title=f"{arrow} Alerta: {symbol}",
                             body=f"{symbol} {verb} ${target:,.4g}. Precio actual: ${current_price:,.4g}",
@@ -1332,8 +1347,17 @@ async def check_and_send_price_alerts(prices: Dict[str, float]) -> Dict:
                             },
                             channel_id="price-alerts",
                         )
+                        # send_push_batch devuelve {"ok": False} ante un error
+                        # de Expo, y ese valor no se miraba nunca.
+                        entregada = bool(res.get("ok", True)) if isinstance(res, dict) else True
                     except Exception as e:
                         print(f"[alerts] push error for {user_id}: {e}")
+                else:
+                    print(f"[alerts] {user_id} sin push token: la alerta de {symbol} se conserva")
+
+                if not entregada:
+                    # Se conserva para reintentar en la proxima pasada.
+                    remaining.append(alert)
             else:
                 remaining.append(alert)
 
