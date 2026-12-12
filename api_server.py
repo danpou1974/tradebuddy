@@ -606,7 +606,15 @@ async def stripe_webhook(request: Request):
 # ------------------------------------------------------------
 
 ADMIN_EMAIL = "danpou1974@gmail.com"
-SCAN_SECRET = os.environ.get("SCAN_SECRET", "buddy-scan-secret-change-me")
+# OJO: este repo es PUBLICO. El valor por defecto que habia aca
+# ("buddy-scan-secret-change-me") era legible por cualquiera, asi que mientras
+# la variable no estuviera puesta en Render las dos rutas que protege quedaban
+# abiertas: se podia forzar el envio de pushes a los usuarios cuando se
+# quisiera. Ahora falla cerrado, igual que ADMIN_SECRET: sin la variable, las
+# rutas responden 503 y el cron deja de andar — que se nota— en vez de quedar
+# abierto en silencio.
+# Configurar en Render: Environment -> SCAN_SECRET = <cadena larga al azar>
+SCAN_SECRET = os.environ.get("SCAN_SECRET", "")
 
 # ── Admin auth ────────────────────────────────────────────────────────────────
 # Every admin endpoint requires both the admin email AND a secret header.
@@ -1404,6 +1412,11 @@ async def manual_alert_check(x_scan_secret: Optional[str] = Header(default=None)
     Endpoint manual para revisar alertas (se puede llamar desde cron-job.org).
     Puede ejecutarse con más frecuencia que scan-signals (cada 5 min).
     """
+    if not SCAN_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Scan disabled: SCAN_SECRET not configured on server",
+        )
     if x_scan_secret != SCAN_SECRET:
         raise HTTPException(status_code=403, detail="Bad secret")
     prices = await fetch_binance_prices()
@@ -1486,6 +1499,11 @@ async def scan_signals(x_scan_secret: Optional[str] = Header(default=None)):
     Devuelve 200 OK inmediatamente y corre el scan en background.
     Así nunca hace timeout en cron-job.org (límite 30s).
     """
+    if not SCAN_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Scan disabled: SCAN_SECRET not configured on server",
+        )
     if x_scan_secret != SCAN_SECRET:
         raise HTTPException(status_code=403, detail="Bad secret")
 
