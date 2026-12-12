@@ -100,6 +100,28 @@ def generate_key() -> str:
 
 
 # ─── Rate limit con ventana deslizante ───────────────────────────────────────
+def ip_confiable(encabezado_reenviado, ip_directa):
+    """Cual de las IP de un pedido proxeado es la que NO controla el cliente.
+
+    Detras de un proxy (Render), la IP que el servidor ve directamente es la del
+    proxy: la misma para todos los usuarios. Usarla como clave de rate limit
+    convierte el limite en un balde compartido por todo el mundo, o sea un boton
+    de apagado: un atacante con una sola IP agota la cuota y el resto de los
+    usuarios recibe 429.
+
+    Se toma el ULTIMO elemento de X-Forwarded-For a proposito. Cada proxy AGREGA
+    al final la IP que efectivamente vio. Si el cliente manda un encabezado
+    inventado, queda adelante y la IP real detras; tomar el primero dejaria que
+    cualquiera se invente una IP por pedido y evada el limite por completo. El
+    ultimo es el unico valor que el cliente no puede elegir.
+    """
+    if encabezado_reenviado:
+        partes = [p.strip() for p in encabezado_reenviado.split(",") if p.strip()]
+        if partes:
+            return partes[-1]
+    return ip_directa or "unknown"
+
+
 class RateLimiter:
     """
     Mismo mecanismo que ya usaban el chat y el regime, pero con la cuota por

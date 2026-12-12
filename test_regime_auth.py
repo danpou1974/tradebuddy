@@ -18,6 +18,7 @@ from regime_auth import (
     RateLimiter,
     authorize,
     generate_key,
+    ip_confiable,
     is_valid_key,
     key_fingerprint,
     load_keys,
@@ -178,3 +179,53 @@ class Entorno(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class IPDetrasDelProxy(unittest.TestCase):
+    """La IP que identifica al cliente cuando hay un proxy delante.
+
+    Es la clave de todos los rate limits. Si devuelve la misma para todos, el
+    limite pasa de proteger el servicio a ser una forma de apagarlo.
+    """
+
+    def test_sin_encabezado_usa_la_ip_directa(self):
+        self.assertEqual(ip_confiable(None, "203.0.113.9"), "203.0.113.9")
+
+    def test_sin_nada_no_explota(self):
+        self.assertEqual(ip_confiable(None, None), "unknown")
+        self.assertEqual(ip_confiable("", ""), "unknown")
+
+    def test_un_solo_proxy_devuelve_la_ip_que_el_proxy_vio(self):
+        # Render recibe del cliente y agrega su IP. La directa es la del proxy.
+        self.assertEqual(
+            ip_confiable("203.0.113.9", "10.0.0.1"), "203.0.113.9"
+        )
+
+    def test_el_cliente_no_puede_inventarse_una_ip(self):
+        # El cliente manda un encabezado falso; el proxy lo deja adelante y
+        # agrega la IP real detras. Tomar el primero seria creerle al atacante.
+        falsa_mas_real = "1.2.3.4, 203.0.113.9"
+        self.assertEqual(
+            ip_confiable(falsa_mas_real, "10.0.0.1"), "203.0.113.9"
+        )
+
+    def test_el_cliente_no_evade_el_limite_cambiando_la_ip_que_declara(self):
+        # Lo que de verdad importa: por mas que el atacante rote el valor que
+        # declara, la clave del balde no cambia, asi que el limite lo alcanza.
+        claves = {
+            ip_confiable("%d.%d.%d.%d, 203.0.113.9" % (i, i, i, i), "10.0.0.1")
+            for i in range(1, 30)
+        }
+        self.assertEqual(claves, {"203.0.113.9"})
+
+    def test_dos_clientes_distintos_no_comparten_balde(self):
+        # El defecto que se arreglo: antes ambos daban la IP del proxy.
+        a = ip_confiable("198.51.100.7", "10.0.0.1")
+        b = ip_confiable("203.0.113.9", "10.0.0.1")
+        self.assertNotEqual(a, b)
+
+    def test_tolera_espacios_y_elementos_vacios(self):
+        self.assertEqual(
+            ip_confiable(" 1.2.3.4 , , 203.0.113.9 , ", "10.0.0.1"),
+            "203.0.113.9",
+        )

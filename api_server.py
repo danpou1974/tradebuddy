@@ -237,6 +237,20 @@ async def health():
     }
 
 
+# ── De quien viene el pedido, detras del proxy de Render ─────────────────────
+def ip_del_cliente(request: Request) -> str:
+    """La IP real del cliente, no la del proxy.
+
+    La decision de cual valor es confiable vive en regime_auth.ip_confiable, que
+    no depende de FastAPI y por eso se puede testear sin levantar el servidor
+    (test_regime_auth.py). Aca solo se sacan los dos valores del request.
+    """
+    return regime_auth.ip_confiable(
+        request.headers.get("x-forwarded-for"),
+        request.client.host if request.client else None,
+    )
+
+
 # ── Rate limit for /api/chat (per-IP, sliding window) ────────────────────────
 # Protects the Groq API budget from spam / scrapers.
 _chat_rate_limits: Dict[str, List[float]] = {}
@@ -287,7 +301,7 @@ _write_limiter = regime_auth.RateLimiter()
 
 def _limit_write(request: Request, nombre: str, por_minuto: int) -> None:
     """Corta el pedido con 429 si esa IP se paso del tope para esa ruta."""
-    ip = request.client.host if request.client else "unknown"
+    ip = ip_del_cliente(request)
     if not _write_limiter.allow("%s:%s" % (nombre, ip), por_minuto):
         raise HTTPException(status_code=429, detail="Too many requests. Please wait a moment.")
 
@@ -295,7 +309,7 @@ def _limit_write(request: Request, nombre: str, por_minuto: int) -> None:
 @app.post("/api/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest, request: Request):
     # Rate limit: 30 requests / minute / IP (Groq cost protection)
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = ip_del_cliente(request)
     if not _allow_chat_request(client_ip):
         raise HTTPException(status_code=429, detail="Too many requests. Please wait a moment.")
 
@@ -389,7 +403,7 @@ async def detect_regime(
     REGIME_REQUIRE_KEY sea false. Un cliente con llave válida obtiene su propia
     cuota (120/min) en lugar de compartir el límite por IP (20/min).
     """
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = ip_del_cliente(request)
     decision = regime_auth.authorize(
         x_api_key, client_ip, REGIME_API_KEYS, REGIME_REQUIRE_KEY, _regime_limiter
     )
@@ -629,13 +643,26 @@ _ADMIN_PATHS = {
     "/api/errors", "/api/scan-signals/debug", "/api/scan-status",
     "/api/signals/inject", "/api/smtp-check", "/api/test-email", "/api/test-exchange",
     "/api/referral/create",
+    # Devuelve "conversions", que trae el email, el uid, el plan y el monto de
+    # cada comprador, y no pedia absolutamente nada para entregarlo.
+    "/api/referral/by-email",
 }
+
+# Rutas admin cuyo path lleva un parametro, asi que no se pueden comparar por
+# igualdad con _ADMIN_PATHS. /api/referral/stats/{code} entrega las conversiones
+# —email, uid, plan y monto de cada comprador— de cualquier codigo.
+_ADMIN_PREFIXES = ("/api/referral/stats/",)
+
+
+def _es_ruta_admin(path: str) -> bool:
+    return path in _ADMIN_PATHS or path.startswith(_ADMIN_PREFIXES)
+
 
 @app.middleware("http")
 async def admin_secret_guard(request: Request, call_next):
     """Enforce X-Admin-Secret header on all admin endpoints. Defense in depth
     alongside the existing per-endpoint admin_email check."""
-    if request.url.path in _ADMIN_PATHS:
+    if _es_ruta_admin(request.url.path):
         if not ADMIN_SECRET:
             return JSONResponse(
                 status_code=503,
@@ -1106,19 +1133,26 @@ async def register_push_token(req: PushTokenRequest, request: Request):
     _limit_write(request, "push_token", 20)
     if not req.token.startswith("ExponentPushToken"):
         raise HTTPException(status_code=400, detail="Invalid Expo push token")
-    clean_email = (req.email or "").strip().lower()
-    is_admin    = clean_email == ADMIN_EMAIL
-    is_vip_email = clean_email in VIP_EMAILS   # server-side whitelist (persiste en código)
     _push_registry[req.user_id] = {
         "token": req.token,
         "lang": req.lang,
-        # NO se mira req.vip: lo manda el CLIENTE en un POST sin autenticar,
-        # asi que cualquiera podia registrarse como VIP y despues leer el feed
-        # completo en /api/signals/list. El VIP solo puede salir de la lista
-        # del servidor o de ser admin.
-        "vip": is_admin or is_vip_email,
+        # Ningun privilegio sale de este pedido. Antes se miraba req.vip; se
+        # cerro eso, pero quedo la puerta de al lado, que concedia lo mismo:
+        #
+        #     is_admin     = req.email == ADMIN_EMAIL
+        #     is_vip_email = req.email in VIP_EMAILS
+        #
+        # req.email lo elige el cliente en un POST sin autenticacion, y los
+        # emails que concedian el privilegio estan escritos en este repo, que es
+        # publico. Cualquiera mandaba uno de ellos y quedaba registrado como
+        # admin bajo el user_id que quisiera.
+        #
+        # El email se guarda porque se usa para notificar, pero no habilita
+        # nada. Para que vuelva a haber un nivel VIP hace falta que el backend
+        # verifique el token de Firebase del usuario; hasta entonces, cerrado.
+        "vip": False,
         "email": req.email or "",
-        "is_admin": is_admin,
+        "is_admin": False,
     }
     _save_push_registry()   # persiste en Firestore
     return {"ok": True, "registered_users": len(_push_registry)}
@@ -1177,17 +1211,17 @@ async def admin_stats(admin_email: str):
 @app.get("/api/signals/list")
 async def signals_list(user_id: Optional[str] = None, email: Optional[str] = None, limit: int = 50):
     """Return recent signals. Only VIP users get the full feed."""
+    # Las tres vias que habia aca terminaban en un email elegido por el cliente:
+    # el del registro (que se escribe con un POST sin autenticar) y el de la
+    # query. Y los emails de VIP_EMAILS estan escritos en este repo publico, asi
+    # que la lista no era una lista de credenciales. Resultado: cualquiera leia
+    # el feed completo pasando un email publicado.
+    #
+    # Queda cerrado hasta que el backend verifique el token de Firebase del
+    # usuario. Ninguna pantalla de la app llama a esta ruta desde el pivote a
+    # "Aprende", asi que no hay nada que se rompa.
     rec = _push_registry.get(user_id or "")
-    rec_email     = (rec.get("email", "") if rec else "").strip().lower()
-    direct_email  = (email or "").strip().lower()   # email enviado directo desde el frontend
-    is_vip = bool(
-        (rec and (rec.get("vip") or rec.get("is_admin")))
-        or rec_email    in VIP_EMAILS   # email en registry
-        # El email directo se acepta SOLO si esta en la lista del servidor:
-        # no concede nada por si mismo, es una via de recuperacion tras un
-        # reinicio que vacia el registro en memoria.
-        or direct_email in VIP_EMAILS
-    )
+    is_vip = bool(rec and (rec.get("vip") or rec.get("is_admin")))
     if not is_vip:
         return {"vip": False, "count": len(_signals_history), "signals": []}
     return {"vip": True, "count": len(_signals_history), "signals": _signals_history[:limit]}
@@ -1972,8 +2006,11 @@ async def referral_stats(code: str, creator_email: str):
     rec = _referral_codes.get(c)
     if not rec:
         raise HTTPException(status_code=404, detail="Code not found")
-    if rec["creator_email"] != creator_email.lower().strip() and \
-       creator_email.lower().strip() != ADMIN_EMAIL:
+    # Antes habia aca un segundo camino: "o el que pide es ADMIN_EMAIL". Ese
+    # email esta escrito en este repo, que es publico, asi que la excepcion
+    # autorizaba a cualquiera que lo copiara. El acceso de administrador va
+    # ahora por X-Admin-Secret (ver _ADMIN_PREFIXES).
+    if rec["creator_email"] != creator_email.lower().strip():
         raise HTTPException(status_code=403, detail="Not authorized")
     total_commission = sum(cv.get("commission", 0) for cv in rec["conversions"])
     return {
