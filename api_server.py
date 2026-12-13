@@ -23,6 +23,7 @@ from hmm_engine import RegimeHMM, build_features
 from data_fetcher import BinanceFetcher, fetch_ticker_universal, fetch_all_timeframes_universal
 from signal_engine import scan_and_emit, debug_scan, WATCHLIST
 from expo_push import send_push_batch, build_signal_message
+import identidad
 import regime_auth
 
 # ── Firebase Admin (Firestore persistence) ────────────────────────────────────
@@ -235,6 +236,65 @@ async def health():
             "require_key": REGIME_REQUIRE_KEY,
         },
     }
+
+
+# ── Quien dice ser el que pide ────────────────────────────────────────────────
+# Tres rutas trataban el user_id del cuerpo como si fuera la identidad del que
+# pide, sin verificar nada. Con el uid de alguien se le podia leer la lista de
+# alertas (que vigila y a que precio), dejarla vacia para que no recibiera mas
+# avisos, y registrar un token de notificaciones propio bajo su uid para que sus
+# avisos llegaran a otro telefono.
+#
+# La decision vive en identidad.py, sin FastAPI ni firebase_admin, para poder
+# probarla sin levantar el servidor (test_identidad.py, 15 tests).
+#
+# Por defecto el modo es PERMISIVO: la app que Apple esta revisando no manda
+# token y sus alertas tienen que seguir funcionando. Pero un token valido que
+# pide por OTRO uid se rechaza en los dos modos, porque un cliente viejo no
+# manda token: eso solo puede ser una sesion real tocando datos ajenos.
+#
+# Para cerrarlo del todo cuando haya una version publicada que mande el token:
+# REQUIRE_USER_AUTH=true en las variables de Render.
+REQUIRE_USER_AUTH = identidad.require_user_auth()
+
+
+def _uid_del_token(request: Request):
+    """(hubo_token, token_valido, uid). No lanza: decide el llamador."""
+    cabecera = request.headers.get("authorization") or ""
+    if not cabecera.lower().startswith("bearer "):
+        return False, False, None
+    token = cabecera[7:].strip()
+    if not token:
+        return False, False, None
+    # _get_firestore() es lo que inicializa firebase_admin; sin eso no hay con
+    # que verificar.
+    _get_firestore()
+    if not _FIREBASE_AVAILABLE or not firebase_admin._apps:
+        # Sin credenciales no se puede verificar nada. Se trata como token
+        # invalido a proposito: aceptarlo a ciegas seria peor que no pedirlo.
+        print("[auth] llego un token pero Firebase Admin no esta configurado")
+        return True, False, None
+    try:
+        from firebase_admin import auth as fb_auth
+        datos = fb_auth.verify_id_token(token)
+        return True, True, datos.get("uid")
+    except Exception as e:
+        print("[auth] token rechazado: %s" % e)
+        return True, False, None
+
+
+def exigir_identidad(request: Request, user_id_pedido: str) -> bool:
+    """Corta el pedido si el que pide no puede probar que es ese usuario.
+
+    Devuelve True si la identidad quedo VERIFICADA (no solo permitida), por si
+    la ruta quiere tratar distinto a un cliente verificado.
+    """
+    hubo, valido, uid = _uid_del_token(request)
+    d = identidad.autorizar(uid, hubo, valido, user_id_pedido, REQUIRE_USER_AUTH)
+    if not d.allowed:
+        print("[auth] rechazado en %s: %s" % (request.url.path, d.motivo))
+        raise HTTPException(status_code=d.status, detail=d.detail)
+    return d.verificado
 
 
 # ── De quien viene el pedido, detras del proxy de Render ─────────────────────
@@ -1131,6 +1191,9 @@ async def register_push_token(req: PushTokenRequest, request: Request):
     """Register / update an Expo push token for a user."""
     # Se registra una vez por arranque: 20/min es holgadisimo.
     _limit_write(request, "push_token", 20)
+    # Se guarda bajo req.user_id: sin esta comprobacion, cualquiera registraba
+    # su propio telefono bajo el uid de otro y le desviaba las notificaciones.
+    exigir_identidad(request, req.user_id)
     if not req.token.startswith("ExponentPushToken"):
         raise HTTPException(status_code=400, detail="Invalid Expo push token")
     _push_registry[req.user_id] = {
@@ -1315,6 +1378,9 @@ async def sync_alerts(req: AlertsSyncRequest, request: Request):
     """
     # Escribe en Firestore. Se llama al cambiar las alertas, no en bucle.
     _limit_write(request, "alerts_sync", 30)
+    # La linea de abajo REEMPLAZA la lista entera de ese uid: sin esta
+    # comprobacion, cualquiera dejaba a otro sin alertas mandando una vacia.
+    exigir_identidad(request, req.user_id)
     _alerts_registry[req.user_id] = [a.dict() for a in req.alerts if a.active]
 
     # Guardar push token en _alert_tokens (registro EXCLUSIVO para alertas de precio).
@@ -1329,9 +1395,53 @@ async def sync_alerts(req: AlertsSyncRequest, request: Request):
 
 
 @app.get("/api/alerts/{user_id}")
-async def get_user_alerts(user_id: str):
-    """Retorna las alertas activas de un usuario (útil para sincronía entre dispositivos)."""
+async def get_user_alerts(user_id: str, request: Request):
+    """Retorna las alertas activas de un usuario (útil para sincronía entre dispositivos).
+
+    Lo que devuelve es el perfil financiero de esa persona: que activos vigila y
+    a que precios. Antes lo entregaba a cualquiera que supiera un uid.
+    """
+    exigir_identidad(request, user_id)
     return {"alerts": _alerts_registry.get(user_id, [])}
+
+
+@app.delete("/api/user/{user_id}")
+async def delete_user_data(user_id: str, request: Request):
+    """Borra todo lo que el backend guarda de un usuario.
+
+    La politica de privacidad publicada promete eliminar el email, el token de
+    notificaciones y los datos de alertas dentro de los 30 dias de un pedido de
+    borrado. No existia ninguna ruta para hacerlo: deleteAccount() en la app
+    borra Firebase Auth y el documento de Firestore, y el backend se quedaba con
+    todo lo demas para siempre.
+
+    Pide identidad como las demas rutas de usuario. Sin eso, seria una forma
+    comoda de borrarle los datos a cualquiera.
+    """
+    _limit_write(request, "user_delete", 5)
+    exigir_identidad(request, user_id)
+
+    borrado = {
+        "push_registry": _push_registry.pop(user_id, None) is not None,
+        "alerts": _alerts_registry.pop(user_id, None) is not None,
+        "alert_token": _alert_tokens.pop(user_id, None) is not None,
+    }
+
+    # Persistir, o vuelve a aparecer en el proximo arranque desde Firestore.
+    try:
+        _save_push_registry()
+        _save_alerts_registry()
+    except Exception as e:
+        # No se le dice al usuario que se borro si no se pudo persistir: al
+        # reiniciar el servidor los datos volverian desde Firestore.
+        print("[delete_user_data] no se pudo persistir el borrado de %s: %s" % (user_id, e))
+        raise HTTPException(
+            status_code=500,
+            detail="Could not complete deletion. Please try again.",
+        )
+
+    print("[delete_user_data] %s -> %s" % (user_id, borrado))
+    return {"ok": True, "deleted": borrado}
 
 
 async def fetch_binance_prices() -> Dict[str, float]:
