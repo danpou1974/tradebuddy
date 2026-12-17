@@ -1935,8 +1935,15 @@ async def test_exchange(admin_email: str):
 
 
 @app.get("/api/subscription/{user_id}")
-async def get_subscription(user_id: str):
-    """Check user's subscription status."""
+async def get_subscription(user_id: str, request: Request):
+    """Check user's subscription status.
+
+    Pide identidad como las demas rutas de usuario: devuelve el plan, el fin del
+    periodo de facturacion y si la suscripcion esta por cancelarse, o sea datos
+    de pago de esa persona. Hoy es inerte porque Stripe no esta configurado,
+    pero el dia que se configure no deberia haber que acordarse de esto.
+    """
+    exigir_identidad(request, user_id)
     if not STRIPE_SECRET_KEY:
         return {"active": False, "plan": "starter", "message": "Stripe not configured"}
 
@@ -1972,7 +1979,11 @@ async def get_subscription(user_id: str):
             "cancel_at_period_end": sub.get("cancel_at_period_end", False),
         }
     except Exception as e:
-        return {"active": False, "plan": "starter", "error": str(e)}
+        # El detalle queda en el registro del servidor, NO se le manda al
+        # cliente: un error de Stripe puede traer el id del cliente o datos de
+        # la cuenta.
+        print("[get_subscription] %s" % e)
+        return {"active": False, "plan": "starter", "error": "Could not read subscription"}
 
 
 # ============================================================
