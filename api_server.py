@@ -24,6 +24,7 @@ from data_fetcher import BinanceFetcher, fetch_ticker_universal, fetch_all_timef
 from signal_engine import scan_and_emit, debug_scan, WATCHLIST
 from expo_push import send_push_batch, build_signal_message
 import identidad
+import textos_alerta
 import regime_auth
 
 # ── Firebase Admin (Firestore persistence) ────────────────────────────────────
@@ -1498,9 +1499,22 @@ async def check_and_send_price_alerts(prices: Dict[str, float]) -> Dict:
                 continue
 
             target = float(alert.get("targetPrice", 0))
-            condition = alert.get("condition", "above")
-            hit = (condition == "above" and current_price >= target) or \
-                  (condition == "below" and current_price <= target)
+            # Pydantic acepta NaN e infinito en un float. Con NaN toda
+            # comparacion da False, asi que la alerta no disparaba nunca y
+            # tampoco se borraba: se quedaba ocupando una de las 5 o 10 que
+            # permite el plan, en silencio. Se descarta en vez de dejarla viva.
+            if target != target or target in (float("inf"), float("-inf")) or target <= 0:
+                print(f"[alerts] {user_id}: {symbol} con precio imposible, se descarta")
+                continue
+            # Cualquier valor que no sea "below" cuenta como "above", igual
+            # que hace la app (condition === above ? arriba : abajo) y que
+            # textos_alerta.py. Antes, un valor inesperado no disparaba NUNCA
+            # y la alerta quedaba viva para siempre.
+            condition = "below" if alert.get("condition") == "below" else "above"
+            if condition == "above":
+                hit = current_price >= target
+            else:
+                hit = current_price <= target
 
             if hit:
                 total_triggered += 1
@@ -1509,13 +1523,22 @@ async def check_and_send_price_alerts(prices: Dict[str, float]) -> Dict:
                 # el usuario perdia la alerta que configuro sin recibir nada.
                 entregada = False
                 if push_token:
-                    arrow = "📈" if condition == "above" else "📉"
-                    verb  = "superó" if condition == "above" else "cayó bajo"
+                    # El aviso estaba escrito en espanol fijo: un usuario con la
+                    # app en ingles, japones, coreano o arabe recibia en su
+                    # telefono "supero" y "Precio actual". El idioma ya se
+                    # guardaba en /api/push-token y no se usaba.
+                    #
+                    # El formato anterior era ",.4g", que ademas daba notacion
+                    # cientifica: una alerta de PEPE avisaba "$1.23e-06".
+                    lang_usuario = (_push_registry.get(user_id) or {}).get("lang", "en")
+                    titulo_aviso, cuerpo_aviso = textos_alerta.texto_de_alerta(
+                        lang_usuario, symbol, condition, target, current_price,
+                    )
                     try:
                         res = await send_push_batch(
                             tokens=[push_token],
-                            title=f"{arrow} Alerta: {symbol}",
-                            body=f"{symbol} {verb} ${target:,.4g}. Precio actual: ${current_price:,.4g}",
+                            title=titulo_aviso,
+                            body=cuerpo_aviso,
                             data={
                                 "type": "price-alert",
                                 "symbol": symbol,
