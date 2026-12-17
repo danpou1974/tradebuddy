@@ -127,6 +127,44 @@ class NumerosQueNoSirven(unittest.TestCase):
         self.assertNotIn("e-", chico)   # nada de notacion cientifica al usuario
 
 
+class BordesQueEncontroLaMutacion(unittest.TestCase):
+    """Los limites exactos del formateo de montos. Cada uno existe porque se
+    corrio el borde a proposito y ningun test se dio cuenta."""
+
+    def test_el_limite_de_los_mil(self):
+        # Cambiar `>= 1000` por `> 1000` dejaba 1000 en la rama de abajo.
+        self.assertEqual(_monto(1000), "1,000")
+        self.assertEqual(_monto(999.5), "999.5")
+
+    def test_el_limite_del_uno(self):
+        # Cambiar `>= 1` por `> 1` mandaba el 1 a la rama de las monedas chicas.
+        self.assertEqual(_monto(1), "1")
+        self.assertEqual(_monto(0.9999), "0.9999")
+
+    def test_el_cero(self):
+        # Cambiar `> 0` por `>= 0` mandaba el 0 a formatearse con 10 decimales.
+        self.assertEqual(_monto(0), "0")
+        self.assertEqual(_monto(0.0), "0")
+
+    def test_un_monto_que_no_sirve_devuelve_None_y_no_cadena_vacia(self):
+        # Quien llama compara con `is None`. Si _monto devolviera cadena vacia,
+        # esa comparacion daria False y el aviso saldria con un "$" sin numero.
+        for malo in (float("nan"), float("inf"), float("-inf"), None, "abc", [], {}):
+            self.assertIsNone(_monto(malo), repr(malo))
+
+    def test_el_aviso_nunca_muestra_un_signo_de_peso_sin_numero(self):
+        # La consecuencia de lo de arriba, vista desde afuera.
+        for malo in (float("nan"), float("inf"), None, "abc", []):
+            _titulo, cuerpo = texto_de_alerta("en", "BTC", "above", malo, malo)
+            self.assertNotIn("$.", cuerpo)
+            self.assertNotIn("$ ", cuerpo)
+            self.assertFalse(cuerpo.rstrip().endswith("$"), cuerpo)
+
+    def test_los_negativos_tambien_se_formatean(self):
+        self.assertEqual(_monto(-1500), "-1,500")
+        self.assertEqual(_monto(-0.5), "-0.5")
+
+
 class NuncaLanza(unittest.TestCase):
 
     def test_con_cualquier_combinacion(self):

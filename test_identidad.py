@@ -104,6 +104,41 @@ class CasosBorde(unittest.TestCase):
         self.assertIn(ATACANTE, d.motivo)
 
 
+class BordesQueEncontroLaMutacion(unittest.TestCase):
+    """Cada test de aca existe porque se rompio el codigo en ese punto y ningun
+    test se dio cuenta. Son huecos que el analisis de mutacion dejo a la vista."""
+
+    def test_un_token_invalido_da_401_y_no_403(self):
+        # Cambiando `hubo_token and token_valido` por `or`, el codigo entraba a
+        # comparar uid con uid_del_token=None y terminaba devolviendo 403 en vez
+        # de 401. Los dos rechazan, por eso ningun test lo notaba, pero el codigo
+        # que distingue "no te pude verificar" de "sos otro" es justamente el que
+        # no conviene tener sin probar.
+        d = autorizar(None, hubo_token=True, token_valido=False,
+                      user_id_pedido=VICTIMA, exigir=False)
+        self.assertEqual(d.status, 401)
+        self.assertNotEqual(d.status, 403)
+
+    def test_un_rechazo_nunca_queda_marcado_como_verificado(self):
+        # El campo `verificado` decide si una ruta puede tratar al cliente como
+        # identificado. En una rama de rechazo tiene que ser False siempre.
+        casos = [
+            (ATACANTE, True, True, VICTIMA, False),    # token de otro
+            (None, True, False, VICTIMA, False),       # token invalido
+            (None, False, False, VICTIMA, True),       # sin token, estricto
+            (VICTIMA, True, True, "", False),          # sin user_id
+        ]
+        for uid, hubo, valido, pedido, exigir in casos:
+            d = autorizar(uid, hubo, valido, pedido, exigir)
+            self.assertFalse(d.allowed, repr(casos))
+            self.assertFalse(d.verificado, "un rechazo quedo como verificado: %r" % (casos,))
+
+    def test_solo_un_token_propio_y_valido_queda_verificado(self):
+        d = autorizar(VICTIMA, hubo_token=True, token_valido=True,
+                      user_id_pedido=VICTIMA, exigir=False)
+        self.assertTrue(d.verificado)
+
+
 class Entorno(unittest.TestCase):
 
     def test_por_defecto_NO_se_exige(self):

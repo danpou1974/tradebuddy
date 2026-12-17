@@ -177,6 +177,55 @@ class Entorno(unittest.TestCase):
             self.assertTrue(require_key(v), v)
 
 
+class ElBordeDeLaVentana(unittest.TestCase):
+    """Que pasa JUSTO al cumplirse la ventana.
+
+    La mutacion cambio `now - t < window_sec` por `<=` en allow() y en usage() y
+    ningun test se dio cuenta: nada comprobaba el borde. Es el que decide si
+    alguien queda bloqueado un segundo de mas.
+    """
+
+    def test_al_cumplirse_la_ventana_el_pedido_viejo_ya_no_cuenta(self):
+        lim = RateLimiter(window_sec=60)
+        # Se llena el cupo en t=0.
+        for i in range(3):
+            self.assertTrue(lim.allow("ip", 3, now=0.0))
+        self.assertFalse(lim.allow("ip", 3, now=0.0))
+
+        # Un instante ANTES de cumplirse la ventana sigue bloqueado.
+        self.assertFalse(lim.allow("ip", 3, now=59.999))
+        # EXACTAMENTE al cumplirse, los viejos ya no cuentan.
+        self.assertTrue(lim.allow("ip", 3, now=60.0))
+
+    def test_usage_deja_de_contar_al_cumplirse_la_ventana(self):
+        lim = RateLimiter(window_sec=60)
+        lim.allow("ip", 10, now=0.0)
+        self.assertEqual(lim.usage("ip", now=59.999), 1)
+        self.assertEqual(lim.usage("ip", now=60.0), 0)
+
+    def test_allow_y_usage_coinciden_en_el_borde(self):
+        # Las dos funciones tienen la misma comparacion: si alguien cambia una
+        # sola, el cupo que se informa deja de ser el que se aplica.
+        lim = RateLimiter(window_sec=30)
+        for i in range(5):
+            lim.allow("ip", 10, now=0.0)
+        for t in (29.999, 30.0, 30.001):
+            usados = lim.usage("ip", now=t)
+            permitido = lim.allow("ip", usados + 1, now=t)
+            self.assertTrue(permitido, "en t=%s usage dijo %d y allow no coincide" % (t, usados))
+            # Deshacer el pedido que acabamos de meter para la vuelta siguiente.
+            lim._buckets["ip"] = [x for x in lim._buckets["ip"] if x != t]
+
+    def test_cada_identidad_tiene_su_propio_cupo(self):
+        lim = RateLimiter(window_sec=60)
+        for i in range(3):
+            self.assertTrue(lim.allow("ip-a", 3, now=0.0))
+        self.assertFalse(lim.allow("ip-a", 3, now=0.0))
+        # Otra IP no deberia verse afectada: este es el bug que ya se arreglo
+        # cuando todos compartian cupo detras del proxy de Render.
+        self.assertTrue(lim.allow("ip-b", 3, now=0.0))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
