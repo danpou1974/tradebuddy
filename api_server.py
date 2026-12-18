@@ -1092,45 +1092,145 @@ def _save_push_registry() -> None:
 _ALERTS_REGISTRY_DOC = "alerts_registry"
 
 def _load_alerts_registry() -> Dict[str, List[Dict]]:
-    """Carga alertas de precio desde Firestore al arrancar (sobrevive reinicios)."""
+    """Carga las alertas al arrancar, de un documento por usuario.
+
+    Si todavia no hay ninguno, migra sola desde el documento unico viejo y lo
+    deja escrito en la forma nueva. La migracion corre una sola vez y no borra
+    el documento viejo: si algo sale mal, los datos siguen ahi."""
     db = _get_firestore()
     if not db:
         return {}
+
+    registro: Dict[str, List[Dict]] = {}
+    try:
+        for doc in db.collection(_ALERTS_COLLECTION).stream():
+            datos = doc.to_dict() or {}
+            alertas = datos.get("alerts", [])
+            if isinstance(alertas, list) and alertas:
+                registro[doc.id] = alertas
+            token = datos.get("token")
+            if isinstance(token, str) and token:
+                _alert_tokens[doc.id] = token
+    except Exception as e:
+        print(f"[firestore] alerts load error: {e}")
+
+    if registro or _alert_tokens:
+        total = sum(len(v) for v in registro.values())
+        print(f"[firestore] {total} alerta(s) de {len(registro)} usuario(s), "
+              f"{len(_alert_tokens)} token(s)")
+        return registro
+
+    # Nada en la coleccion nueva: puede ser una instalacion limpia o una que
+    # viene del documento unico. Se mira el viejo y, si tiene algo, se migra.
+    return _migrar_alertas_del_documento_unico(db)
+
+
+def _migrar_alertas_del_documento_unico(db) -> Dict[str, List[Dict]]:
+    """Pasa las alertas del documento unico viejo a un documento por usuario.
+
+    El documento viejo NO se borra a proposito: si la migracion sale mal, o si
+    hay que volver atras, los datos siguen donde estaban."""
     try:
         doc = db.collection("vip_signals").document(_ALERTS_REGISTRY_DOC).get()
-        if doc.exists:
-            data = doc.to_dict()
-            reg = data.get("registry", {})
-            # Los tokens se guardan en el mismo documento: sin ellos las
-            # alertas vuelven pero no hay a quien notificar.
-            toks = data.get("tokens", {})
-            if isinstance(toks, dict) and toks:
-                _alert_tokens.update(toks)
-                print(f"[firestore] {len(toks)} push token(s) de alertas cargados")
-            if isinstance(reg, dict) and reg:
-                total = sum(len(v) for v in reg.values())
-                print(f"[firestore] {total} alerta(s) de precio cargadas para {len(reg)} usuario(s)")
-                return reg
+        if not doc.exists:
+            return {}
+        data = doc.to_dict() or {}
+        reg = data.get("registry", {})
+        toks = data.get("tokens", {})
+
+        if isinstance(toks, dict) and toks:
+            _alert_tokens.update(toks)
+        if not isinstance(reg, dict) or not reg:
+            return {}
+
+        total = sum(len(v) for v in reg.values() if isinstance(v, list))
+        print(f"[firestore] MIGRANDO {total} alerta(s) de {len(reg)} usuario(s) "
+              f"del documento unico a un documento por usuario")
+
+        for user_id, alertas in reg.items():
+            if not isinstance(alertas, list):
+                continue
+            try:
+                db.collection(_ALERTS_COLLECTION).document(user_id).set({
+                    "alerts": alertas,
+                    "token": toks.get(user_id) if isinstance(toks, dict) else None,
+                    "updated_at": admin_firestore.SERVER_TIMESTAMP,
+                    "migrado_del_documento_unico": True,
+                })
+            except Exception as e:
+                # Que falle uno no puede dejar a los demas sin migrar.
+                print(f"[firestore] migracion fallo para {user_id}: {e}")
+
+        print("[firestore] migracion lista (el documento viejo se deja como respaldo)")
+        return {k: v for k, v in reg.items() if isinstance(v, list)}
     except Exception as e:
-        print(f"[firestore] alerts_registry load error: {e}")
+        print(f"[firestore] alerts migration error: {e}")
     return {}
 
-def _save_alerts_registry() -> None:
-    """Persiste _alerts_registry en Firestore."""
+# Una coleccion con UN DOCUMENTO POR USUARIO, en vez del documento unico de
+# antes. El cambio no es cosmetico: resuelve tres cosas que el documento unico
+# hacia mal, y las tres en silencio.
+#
+#   1. EL TECHO. Firestore corta en 1 MiB por documento. Con las alertas de
+#      todos adentro, el techo medido esta entre 744 y 2.100 usuarios segun
+#      cuantas alertas tenga cada uno. Pasado eso el set() falla, el except lo
+#      imprime y sigue, y las alertas dejan de guardarse SIN QUE NADIE SE
+#      ENTERE: al siguiente reinicio de Render se pierden todas las creadas
+#      desde entonces.
+#   2. LA CARRERA. Cada guardado reescribia el documento entero, asi que dos
+#      personas creando una alerta en el mismo instante se pisaban: la ultima
+#      en escribir borraba la alerta de la primera.
+#   3. EL COSTO. Reescribir las alertas de todos cada vez que una sola persona
+#      toca la suya es caro y crece con los usuarios.
+_ALERTS_COLLECTION = "user_alerts"
+
+def _save_alerts_de_usuario(user_id: str) -> None:
+    """Persiste las alertas y el token de UN usuario. Es lo que hay que llamar
+    cuando cambia la lista de una persona: escribe su documento y nada mas."""
     db = _get_firestore()
     if not db:
         return
     try:
-        db.collection("vip_signals").document(_ALERTS_REGISTRY_DOC).set({
-            "registry": _alerts_registry,
-            # Los tokens vivian SOLO en memoria: tras cada reinicio de Render
-            # las alertas volvian y los tokens no, asi que no habia a quien
-            # avisarle. Van en el mismo documento.
-            "tokens": _alert_tokens,
+        alertas = _alerts_registry.get(user_id, [])
+        datos = {
+            "alerts": alertas,
+            # El token va junto con las alertas: vivia solo en memoria y tras
+            # cada reinicio de Render las alertas volvian y los tokens no, asi
+            # que no habia a quien avisarle.
+            "token": _alert_tokens.get(user_id),
             "updated_at": admin_firestore.SERVER_TIMESTAMP,
-        })
+        }
+        db.collection(_ALERTS_COLLECTION).document(user_id).set(datos)
     except Exception as e:
-        print(f"[firestore] alerts_registry save error: {e}")
+        print(f"[firestore] alerts save error ({user_id}): {e}")
+
+def _borrar_alertas_de_usuario(user_id: str) -> None:
+    """Borra el documento de alertas de una persona.
+
+    HACE FALTA de verdad, no es simetria: con el documento unico, sacar a
+    alguien del diccionario y reescribirlo bastaba para que desapareciera. Con
+    un documento por usuario, el documento se queda donde esta hasta que alguien
+    lo borre. Como esto es el borrado de cuenta —un requisito legal y de la
+    guia 5.1.1(v) de Apple—, no borrarlo seria decir que se borraron unos datos
+    que siguen ahi."""
+    db = _get_firestore()
+    if not db:
+        return
+    db.collection(_ALERTS_COLLECTION).document(user_id).delete()
+
+
+def _save_alerts_registry() -> None:
+    """Persiste a TODOS los usuarios, uno por documento.
+
+    Solo hace falta para la migracion desde el documento unico. Para el uso
+    normal esta _save_alerts_de_usuario(): escribir a todos porque cambio uno es
+    justo lo que se vino a sacar."""
+    db = _get_firestore()
+    if not db:
+        return
+    usuarios = set(_alerts_registry) | set(_alert_tokens)
+    for user_id in usuarios:
+        _save_alerts_de_usuario(user_id)
 
 def _firestore_remove_triggered_alerts(user_id: str, remaining: List[Dict]) -> None:
     """
@@ -1389,8 +1489,10 @@ async def sync_alerts(req: AlertsSyncRequest, request: Request):
     if req.push_token and req.push_token.startswith("ExponentPushToken"):
         _alert_tokens[req.user_id] = req.push_token
 
-    # Persistir alertas en Firestore (sobreviven reinicios de Render)
-    _save_alerts_registry()
+    # Persistir en Firestore (sobreviven reinicios de Render). Solo el
+    # documento de esta persona: antes se reescribia el de todos, y dos
+    # personas sincronizando a la vez se pisaban.
+    _save_alerts_de_usuario(req.user_id)
 
     return {"ok": True, "stored": len(_alerts_registry[req.user_id])}
 
@@ -1429,9 +1531,13 @@ async def delete_user_data(user_id: str, request: Request):
     }
 
     # Persistir, o vuelve a aparecer en el proximo arranque desde Firestore.
+    # El borrado del documento va SIN try propio a proposito: si falla, tiene
+    # que llegar al except de abajo y contestar un error. Decir "listo, se
+    # borro" sobre unos datos que siguen en Firestore es lo unico que no se
+    # puede hacer aca.
     try:
         _save_push_registry()
-        _save_alerts_registry()
+        _borrar_alertas_de_usuario(user_id)
     except Exception as e:
         # No se le dice al usuario que se borro si no se pudo persistir: al
         # reiniciar el servidor los datos volverian desde Firestore.
@@ -1564,8 +1670,9 @@ async def check_and_send_price_alerts(prices: Dict[str, float]) -> Dict:
         # Actualizar el registro en memoria y Firestore
         _alerts_registry[user_id] = remaining
         if len(remaining) < len(alerts):   # al menos una alerta se disparó
-            # Persiste el estado actualizado (sin las disparadas)
-            _save_alerts_registry()
+            # Persiste el estado actualizado (sin las disparadas), solo el de
+            # esta persona.
+            _save_alerts_de_usuario(user_id)
             # También actualiza el documento del usuario en Firestore
             # para que la app no re-sincronice alertas ya procesadas
             _firestore_remove_triggered_alerts(user_id, remaining)
