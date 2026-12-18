@@ -2133,6 +2133,63 @@ REFERRAL_COMMISSION_PCT = 20  # % comisión para el creador (1er pago)
 #           uses, active, conversions: [{userId, plan, amount, ts}] }
 _referral_codes: Dict[str, Dict] = {}
 
+# ── Referidos — persistencia en Firestore ────────────────────────────────────
+# Esto vivia SOLO en memoria, con un "migrar a Firestore cuando escale" al lado.
+# No es cosa de escala: Render reinicia por un despliegue, por una caida o por
+# inactividad, y en cada reinicio se perdia todo. Lo que se perdia:
+#
+#   - El codigo del creador, que deja de funcionar de un momento a otro y el
+#     creador se entera por sus seguidores.
+#   - LAS CONVERSIONES. Esto es lo grave: es el registro de cuantas ventas trajo
+#     cada creador, y es la base para pagarle el 20% que se le prometio. Si
+#     alguien trae diez ventas y Render reinicia, no queda ninguna prueba de que
+#     las trajo. Una deuda con un tercero no puede depender de que un proceso no
+#     se reinicie.
+#
+# Un documento por codigo, igual que las alertas. Los creadores son un punado,
+# pero las conversiones de uno solo crecen sin techo, asi que conviene que cada
+# codigo tenga el suyo.
+_REFERRALS_COLLECTION = "referral_codes"
+
+def _save_referral(code: str) -> None:
+    """Persiste UN codigo de referido con sus conversiones."""
+    db = _get_firestore()
+    if not db:
+        return
+    rec = _referral_codes.get(code)
+    if rec is None:
+        return
+    try:
+        db.collection(_REFERRALS_COLLECTION).document(code).set({
+            **rec,
+            "updated_at": admin_firestore.SERVER_TIMESTAMP,
+        })
+    except Exception as e:
+        print(f"[firestore] referral save error ({code}): {e}")
+
+def _load_referrals() -> Dict[str, Dict]:
+    """Carga los codigos de referido al arrancar."""
+    db = _get_firestore()
+    if not db:
+        return {}
+    codigos: Dict[str, Dict] = {}
+    try:
+        for doc in db.collection(_REFERRALS_COLLECTION).stream():
+            datos = doc.to_dict() or {}
+            datos.pop("updated_at", None)
+            codigos[doc.id] = datos
+        if codigos:
+            conversiones = sum(len(r.get("conversions", [])) for r in codigos.values())
+            print(f"[firestore] {len(codigos)} codigo(s) de referido, "
+                  f"{conversiones} conversion(es)")
+    except Exception as e:
+        print(f"[firestore] referrals load error: {e}")
+    return codigos
+
+# Se llena al arrancar. Va despues de definir _load_referrals y no en la linea de
+# la declaracion, que esta mas arriba: en Python el orden importa.
+_referral_codes.update(_load_referrals())
+
 
 class ReferralCreateRequest(BaseModel):
     admin_email: str
@@ -2179,6 +2236,7 @@ async def referral_create(req: ReferralCreateRequest):
         "created_at": int(_time.time()),
         "conversions": [],
     }
+    _save_referral(code)   # o se pierde en el proximo reinicio de Render
     return {"ok": True, "code": code}
 
 
@@ -2221,6 +2279,9 @@ async def referral_convert(req: ReferralConvertRequest, request: Request):
         "commission": commission,
         "ts": int(_time.time()),
     })
+    # Se persiste ANTES de contestar: si el servidor se cae entre contestar y
+    # guardar, el creador se queda sin el registro de una venta que si trajo.
+    _save_referral(code)
     return {
         "ok": True,
         "commission_earned": commission,
@@ -2306,4 +2367,5 @@ async def admin_referral_toggle(admin_email: str, code: str, active: bool):
     if not rec:
         raise HTTPException(status_code=404, detail="Code not found")
     rec["active"] = active
+    _save_referral(c)
     return {"ok": True, "code": c, "active": active}
