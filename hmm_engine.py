@@ -66,27 +66,61 @@ def _macd_hist(close: pd.Series, fast=12, slow=26, sig=9) -> pd.Series:
     return macd - signal
 
 
+def _cambio_de_volumen(vol: pd.Series) -> pd.Series:
+    """Logaritmo del cambio de volumen, acotado.
+
+    Una vela con volumen 0 daba infinito (x/0) o -23 (el 1e-10), y el infinito
+    reventaba el entrenamiento: NEAR semanal devolvia un 500. Con +-5 (unas 150
+    veces) sigue siendo un extremo, pero no se lleva un estado entero para si.
+    """
+    previo = vol.shift(1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cambio = np.log(vol / previo).clip(-5, 5)
+    # 0 despues de 0: no cambio nada. La primera vela no tiene anterior: NaN.
+    return cambio.mask((vol == 0) & (previo == 0), 0.0)
+
+
 def build_features(df: pd.DataFrame, vol_window=20) -> pd.DataFrame:
     f = pd.DataFrame(index=df.index)
     f["log_return"] = np.log(df["close"] / df["close"].shift(1))
     f["volatility"]  = f["log_return"].rolling(vol_window).std()
     f["rsi"]         = _rsi(df["close"])
     f["macd_hist"]   = _macd_hist(df["close"])
-    f["vol_change"]  = np.log(df["volume"] / df["volume"].shift(1) + 1e-10)
+    f["vol_change"]  = _cambio_de_volumen(df["volume"])
     return f.dropna()
 
 
 def _train_hmm(X, n_states, n_iter=300, tol=1e-5):
     km = KMeans(n_clusters=n_states, random_state=42, n_init=10)
     km.fit(X)
-    model = GaussianHMM(
-        n_components=n_states, covariance_type="diag",
-        n_iter=n_iter, tol=tol, random_state=42,
-        init_params="stc", params="stmc",
-    )
-    model.means_init = km.cluster_centers_
-    model.fit(X)
+    # "scaling" hace la misma cuenta que "log" (mismo ajuste, mismas vueltas) en
+    # la cuarta parte del tiempo. En Render, unas 15 veces mas lento que una PC,
+    # es la diferencia entre 3 y 12 segundos por activo.
+    try:
+        model = _ajustar(X, km.cluster_centers_, n_iter, tol, "scaling")
+    except (RuntimeError, ValueError):
+        # Con un dato muy extremo "scaling" se queda sin decimales. "log" no.
+        model = _ajustar(X, km.cluster_centers_, n_iter, tol, "log")
+    # Para clasificar se usa siempre "log": es una sola pasada, y el dia de un
+    # derrumbe es justo cuando "scaling" fallaria y mas se mira la app.
+    model.implementation = "log"
     _sanitize_hmm(model, n_states)
+    return model
+
+
+def _ajustar(X, centros, n_iter, tol, implementation):
+    model = GaussianHMM(
+        n_components=len(centros), covariance_type="diag",
+        n_iter=n_iter, tol=tol, random_state=42,
+        init_params="stc", params="stmc", implementation=implementation,
+    )
+    # means_, no means_init: ese nombre es de sklearn y hmmlearn lo ignoraba. Al
+    # no encontrar means_ corria su propio KMeans, identico a este: el resultado
+    # es el mismo, pero se pagaba dos veces.
+    model.means_ = centros
+    model.fit(X)
+    if not np.isfinite(model.means_).all():
+        raise ValueError("el ajuste no dio numeros validos")
     return model
 
 
@@ -212,12 +246,15 @@ class RegimeHMM:
         pred  = self.predict(df)
         last  = pred.iloc[-1]
         state = int(last["state"])
-        arr   = pred["state"].values
-        stab  = 1
-        for s in reversed(arr[:-1]):
-            if s == state: stab += 1
-            else: break
         regime = self.labels.get(state, "Desconocido")
+        # Velas seguidas con el mismo REGIMEN, no con el mismo estado: varios
+        # estados comparten nombre, y contando estados la app decia "1 vela
+        # estable" de un regimen que llevaba diez.
+        arr   = pred["regime"].values
+        stab  = 1
+        for r in reversed(arr[:-1]):
+            if r == regime: stab += 1
+            else: break
         # Suma las probabilidades de los estados que comparten etiqueta (con
         # umbrales absolutos varios estados pueden llamarse igual). El dict por
         # comprension anterior pisaba las claves repetidas -> posteriors y

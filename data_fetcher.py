@@ -6,6 +6,7 @@ Crypto  → KuCoin REST + OKX REST (sin ccxt, sin load_markets, ~1-2s/fetch)
 Forex / Gold / Acciones → yfinance (~15 min delay)
 """
 
+import re
 import time
 import requests
 import numpy as np
@@ -47,7 +48,11 @@ DEFAULT_TFS = ["5m","15m","1h","4h","1d"]
 
 # Mapeos de timeframe para cada exchange
 _KUCOIN_TF = {"5m":"5min","15m":"15min","1h":"1hour","4h":"4hour","1d":"1day","1w":"1week"}
-_OKX_TF    = {"5m":"5m",  "15m":"15m",  "1h":"1H",   "4h":"4H",  "1d":"1D",  "1w":"1W"}
+_OKX_TF    = {"5m":"5m",  "15m":"15m",  "1h":"1H",   "4h":"4H",  "1d":"1Dutc",  "1w":"1Wutc"}
+# 1Dutc y no 1D: el "1D" de OKX cierra a las 16:00 UTC (medianoche de Hong Kong),
+# asi que al caer de KuCoin a OKX cambiaban todas las velas diarias.
+
+_SEGUNDOS = {"5m":300, "15m":900, "1h":3600, "4h":14400, "1d":86400, "1w":604800}
 
 
 class CryptoFetcher:
@@ -69,8 +74,13 @@ class CryptoFetcher:
     def _fetch_kucoin(self, timeframe: str, limit: int):
         tf   = _KUCOIN_TF.get(timeframe, "1hour")
         cap  = min(limit, 1500)   # KuCoin max 1500 candles
+        # El rango va por fechas. Antes se mandaba pageSize, que este endpoint no
+        # conoce: lo ignoraba y devolvia siempre 100 velas, se pidieran las que
+        # se pidieran.
+        fin  = int(time.time())
+        ini  = fin - cap * _SEGUNDOS.get(timeframe, 3600)
         url  = (f"https://api.kucoin.com/api/v1/market/candles"
-                f"?symbol={self._kucoin_sym}&type={tf}&pageSize={cap}")
+                f"?symbol={self._kucoin_sym}&type={tf}&startAt={ini}&endAt={fin}")
         resp = requests.get(url, timeout=12)
         resp.raise_for_status()
         data = resp.json()
@@ -91,17 +101,46 @@ class CryptoFetcher:
 
     # ── OKX ───────────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _okx_json(sesion, url: str):
+        """Un pedido a OKX, esperando un poco si dice que vamos muy rapido.
+
+        El limite es por IP y la de Render se comparte. Sin reintento, una
+        negativa de un segundo dejaba al activo sin regimen y la app caia al
+        calculo de 24 h sin avisar.
+        """
+        for espera in (0.5, 1, 2, None):
+            resp = sesion.get(url, timeout=12)
+            if resp.status_code != 429:
+                resp.raise_for_status()
+                data = resp.json()
+                if data.get("code") == "0":
+                    return data.get("data", [])
+                if data.get("code") != "50011":   # 50011 = demasiados pedidos
+                    raise Exception(f"OKX API error: {data.get('msg', data)}")
+            if espera is not None:
+                time.sleep(espera)
+        raise Exception("OKX: demasiados pedidos")
+
     def _fetch_okx(self, timeframe: str, limit: int):
-        tf  = _OKX_TF.get(timeframe, "1H")
-        cap = min(limit, 300)   # OKX max 300 por request
-        url = (f"https://www.okx.com/api/v5/market/candles"
-               f"?instId={self._okx_sym}&bar={tf}&limit={cap}")
-        resp = requests.get(url, timeout=12)
-        resp.raise_for_status()
-        data = resp.json()
-        if data.get("code") != "0":
-            raise Exception(f"OKX API error: {data.get('msg', data)}")
-        candles = data.get("data", [])
+        tf      = _OKX_TF.get(timeframe, "1H")
+        candles = []
+        # Una sola conexion para todas las paginas: abrir una por cada una llevaba
+        # tres veces mas tiempo que bajar las velas.
+        sesion  = requests.Session()
+        # OKX da 300 por pedido. Las recientes salen de /candles y las
+        # anteriores de /history-candles, paginando hacia atras con `after`.
+        while len(candles) < limit:
+            cap  = min(limit - len(candles), 300)
+            ruta = "history-candles" if candles else "candles"
+            url  = (f"https://www.okx.com/api/v5/market/{ruta}"
+                    f"?instId={self._okx_sym}&bar={tf}&limit={cap}")
+            if candles:
+                url += f"&after={candles[-1][0]}"
+            pagina = self._okx_json(sesion, url)
+            candles.extend(pagina)
+            if len(pagina) < cap:
+                break   # no hay mas historia
         # Formato: [ts_ms, open, high, low, close, vol, ...] — NEWEST FIRST
         result = []
         for row in reversed(candles):
@@ -117,25 +156,20 @@ class CryptoFetcher:
     # ── Fetch raw con fallback ─────────────────────────────────────────────────
 
     def _fetch_raw(self, timeframe="1h", limit=300):
+        # OKX primero: medido el 2026-12-28, desde Render KuCoin falla y todo
+        # venia de OKX igual, despues de perder un pedido. Y conviene que la
+        # fuente sea siempre la misma: el volumen no coincide entre exchanges, y
+        # un modelo entrenado con otro volumen puede dar otra etiqueta.
         errors = []
-
-        try:
-            raw = self._fetch_kucoin(timeframe, limit)
-            if raw and len(raw) >= 60:
-                print(f"  [KUCOIN] {self.symbol} {timeframe} OK ({len(raw)} velas)")
-                return raw
-            errors.append(f"KuCoin: solo {len(raw)} velas")
-        except Exception as e:
-            errors.append(f"KuCoin: {e}")
-
-        try:
-            raw = self._fetch_okx(timeframe, min(limit, 300))
-            if raw and len(raw) >= 60:
-                print(f"  [OKX] {self.symbol} {timeframe} OK ({len(raw)} velas)")
-                return raw
-            errors.append(f"OKX: solo {len(raw)} velas")
-        except Exception as e:
-            errors.append(f"OKX: {e}")
+        for nombre, pedir in (("OKX", self._fetch_okx), ("KuCoin", self._fetch_kucoin)):
+            try:
+                raw = pedir(timeframe, limit)
+                if raw and len(raw) >= 60:
+                    print(f"  [{nombre.upper()}] {self.symbol} {timeframe} OK ({len(raw)} velas)")
+                    return raw
+                errors.append(f"{nombre}: solo {len(raw)} velas")
+            except Exception as e:
+                errors.append(f"{nombre}: {e}")
 
         raise Exception(f"Todos los exchanges fallaron para {self.symbol} {timeframe}: {'; '.join(errors)}")
 
@@ -198,12 +232,12 @@ class CryptoFetcher:
         df.set_index("ts", inplace=True)
         return df.astype(float)
 
-    def fetch_all_timeframes(self, timeframes=None):
+    def fetch_all_timeframes(self, timeframes=None, limit=None):
         tfs  = timeframes or DEFAULT_TFS
         data = {}
         for tf in tfs:
             try:
-                data[tf] = self.fetch_ohlcv(tf)
+                data[tf] = self.fetch_ohlcv(tf, limit)
                 time.sleep(0.2)
             except Exception as e:
                 print(f"  [ERROR] {self.symbol} {tf}: {e}")
@@ -250,7 +284,8 @@ class YahooFetcher:
             print(f"  [YAHOO OHLCV] {self.symbol} {timeframe}: {e}")
             return pd.DataFrame()
 
-    def fetch_all_timeframes(self, timeframes=None):
+    def fetch_all_timeframes(self, timeframes=None, limit=None):
+        # Yahoo se pide por periodo (YAHOO_TF), no por cantidad: limit no aplica.
         tfs  = timeframes or DEFAULT_TFS
         data = {}
         for tf in tfs:
@@ -262,14 +297,23 @@ class YahooFetcher:
         return data
 
 
+# Cualquier par contra USDT es cripto. Antes solo iban al exchange los 15 de
+# CRYPTO_SYMBOLS; los otros ~100 que muestra la app (LTC, TRX, SUI...) se buscaban
+# en Yahoo como "LTC/USDT", que no existe, y se quedaban sin regimen. El formato
+# es estricto porque el simbolo llega del cliente y termina adentro de una URL.
+_PAR_USDT = re.compile(r"[A-Z0-9]{1,20}/USDT")
+
+
 def get_fetcher(symbol):
-    return CryptoFetcher(symbol) if symbol in CRYPTO_SYMBOLS else YahooFetcher(symbol)
+    if symbol in CRYPTO_SYMBOLS or _PAR_USDT.fullmatch(symbol):
+        return CryptoFetcher(symbol)
+    return YahooFetcher(symbol)
 
 def fetch_ticker_universal(symbol):
     return get_fetcher(symbol).fetch_ticker()
 
-def fetch_all_timeframes_universal(symbol, timeframes=None):
-    return get_fetcher(symbol).fetch_all_timeframes(timeframes)
+def fetch_all_timeframes_universal(symbol, timeframes=None, limit=None):
+    return get_fetcher(symbol).fetch_all_timeframes(timeframes, limit)
 
 
 def make_synthetic_ohlcv(n=1500, seed=42, freq="1h", start_price=2000.0):

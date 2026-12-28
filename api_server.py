@@ -19,7 +19,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import List, Optional, Dict
 
-from hmm_engine import RegimeHMM, build_features
+import regime_model
+from concurrent.futures import ThreadPoolExecutor
 from data_fetcher import BinanceFetcher, fetch_ticker_universal, fetch_all_timeframes_universal
 from signal_engine import scan_and_emit, debug_scan, WATCHLIST
 from expo_push import send_push_batch, build_signal_message
@@ -445,9 +446,52 @@ class RegimeResponse(BaseModel):
     features: Dict[str, float] = {}
 
 
-# Cache trained models to avoid retraining on every request
-_hmm_cache: Dict[str, tuple] = {}  # key: "symbol_tf" -> (model, timestamp)
 import time as _time
+
+# Un solo hilo para entrenar, aparte del resto. El Dashboard pide seis activos
+# juntos: con un CPU, entrenar los seis a la vez hace que lleguen todos tarde, y
+# en fila el primero llega enseguida. Aparte del executor comun para que la fila
+# no deje sin hilos a las demas rutas. Y como es uno solo, dos pedidos del mismo
+# activo no lo entrenan dos veces: el segundo ya encuentra el modelo hecho.
+_hilo_de_modelos = ThreadPoolExecutor(max_workers=1, thread_name_prefix="regimen")
+
+
+async def _leer_regimen(symbol: str, timeframe: str) -> dict:
+    """Baja las velas y las clasifica. 400 si no hay datos."""
+    # En hilos aparte: bajar velas usa requests.get() + time.sleep() y entrenar
+    # es CPU pura. En el event loop congelaban el servidor entero.
+    loop = asyncio.get_event_loop()
+    df = None
+    try:
+        data = await loop.run_in_executor(
+            None, fetch_all_timeframes_universal,
+            symbol, [timeframe], regime_model.VELAS_A_PEDIR,
+        )
+        df = data.get(timeframe)
+    except Exception as e:
+        print(f"Data fetch error for {symbol}: {e}")
+
+    if df is not None:
+        # Que modelo se usa y sobre que velas lo decide regime_model: ahi esta
+        # explicado por que un dia ya cerrado cambiaba de etiqueta.
+        try:
+            info = await loop.run_in_executor(
+                _hilo_de_modelos, regime_model.regimen_actual, symbol, timeframe, df
+            )
+            regime_model.guardar_lectura(symbol, timeframe, info)
+            return info
+        except regime_model.DatosInsuficientes as e:
+            print(f"[regimen] {symbol} {timeframe}: {e}")
+
+    # El exchange no contesto: sirve la lectura de la vela anterior.
+    anterior = regime_model.lectura_guardada(symbol, timeframe, velas_de_gracia=1)
+    if anterior is not None:
+        return anterior
+    raise HTTPException(
+        status_code=400,
+        detail=f"Insufficient data for {symbol} ({timeframe}). "
+               f"Need {regime_model.VELAS_MINIMAS}+ candles.",
+    )
 
 
 @app.post("/api/regime", response_model=RegimeResponse)
@@ -458,7 +502,8 @@ async def detect_regime(
 ):
     """
     Real HMM regime detection using trained Gaussian HMM.
-    Fetches market data, builds features, trains/caches model, returns regime.
+    Fetches market data and classifies the last CLOSED candle with a model that
+    stays fixed between cutoffs (see regime_model.py).
 
     Autenticación: el header X-API-Key es opcional mientras
     REGIME_REQUIRE_KEY sea false. Un cliente con llave válida obtiene su propia
@@ -471,65 +516,15 @@ async def detect_regime(
     if not decision.allowed:
         raise HTTPException(status_code=decision.status, detail=decision.detail)
 
-    cache_key = f"{req.symbol}_{req.timeframe}"
-    now = _time.time()
+    # Una temporalidad desconocida caia en silencio a velas de 1 hora: se
+    # contestaba un regimen que no era el que se habia pedido.
+    if req.timeframe not in regime_model.SEGUNDOS:
+        raise HTTPException(status_code=400, detail="Unsupported timeframe")
 
     try:
-        # Fetch OHLCV data — solo el timeframe pedido (evita 4 fetches innecesarios
-        # por request y habilita el semanal, que no está en los TF por defecto)
-        # En un hilo aparte: usa requests.get() + time.sleep(), los dos
-        # bloqueantes. En el event loop congelaba el servidor entero.
-        loop = asyncio.get_event_loop()
-        df = None
-        try:
-            data = await loop.run_in_executor(
-                None, fetch_all_timeframes_universal, req.symbol, [req.timeframe]
-            )
-            df = data.get(req.timeframe)
-        except Exception as e:
-            print(f"Data fetch error for {req.symbol}: {e}")
-
-        # Hacen falta 70, no 60: build_features descarta 20 filas por el
-        # rolling(20) de volatilidad, y RegimeHMM.fit exige 50 filas de
-        # features. Con 60-69 velas el chequeo pasaba y despues reventaba el
-        # fit, devolviendo un 500 con el mensaje interno en vez de este 400.
-        if df is None or len(df) < 70:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Insufficient data for {req.symbol} ({req.timeframe}). Need 70+ candles."
-            )
-
-        # Check cache (reuse model if < 15 min old)
-        cached = _hmm_cache.get(cache_key)
-        if cached and (now - cached[1]) < 900:
-            model = cached[0]
-        else:
-            # Entrenar el HMM son ~4,3 s de CPU pura (KMeans + 300 iteraciones
-            # de EM). En el event loop, cada pedido congelaba el proceso
-            # completo para todos los demas usuarios.
-            def _entrenar():
-                m = RegimeHMM(n_states=7)
-                m.fit(df, auto_select=False)
-                return m
-
-            model = await loop.run_in_executor(None, _entrenar)
-            _hmm_cache[cache_key] = (model, now)
-
-        # current_regime vuelve a correr predict() sobre todo el DataFrame:
-        # tambien fuera del event loop.
-        info = await loop.run_in_executor(None, model.current_regime, df)
-
-        # Get latest feature values for the app
-        feat = build_features(df)
-        latest_feat = {}
-        if len(feat) > 0:
-            last = feat.iloc[-1]
-            latest_feat = {
-                "log_return": round(float(last.get("log_return", 0)), 6),
-                "volatility": round(float(last.get("volatility", 0)), 6),
-                "rsi": round(float(last.get("rsi", 50)), 2),
-                "macd_hist": round(float(last.get("macd_hist", 0)), 4),
-            }
+        info = regime_model.lectura_guardada(req.symbol, req.timeframe)
+        if info is None:
+            info = await _leer_regimen(req.symbol, req.timeframe)
 
         return RegimeResponse(
             symbol=req.symbol,
@@ -537,7 +532,10 @@ async def detect_regime(
             confidence=round(info["confidence"], 4),
             stability=info["stability"],
             posteriors={k: round(v, 4) for k, v in info["posteriors"].items()},
-            features=latest_feat,
+            features={
+                k: round(float(info["features"][k]), d)
+                for k, d in (("log_return", 6), ("volatility", 6), ("rsi", 2), ("macd_hist", 4))
+            },
         )
 
     except HTTPException:
