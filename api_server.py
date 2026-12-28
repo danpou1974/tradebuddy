@@ -305,11 +305,12 @@ def ip_del_cliente(request: Request) -> str:
 
     La decision de cual valor es confiable vive en regime_auth.ip_confiable, que
     no depende de FastAPI y por eso se puede testear sin levantar el servidor
-    (test_regime_auth.py). Aca solo se sacan los dos valores del request.
+    (test_regime_auth.py). Aca solo se sacan los valores del request.
     """
     return regime_auth.ip_confiable(
         request.headers.get("x-forwarded-for"),
         request.client.host if request.client else None,
+        request.headers.get("cf-connecting-ip"),
     )
 
 
@@ -1307,15 +1308,17 @@ async def register_push_token(req: PushTokenRequest, request: Request):
         # publico. Cualquiera mandaba uno de ellos y quedaba registrado como
         # admin bajo el user_id que quisiera.
         #
-        # El email se guarda porque se usa para notificar, pero no habilita
-        # nada. Para que vuelva a haber un nivel VIP hace falta que el backend
+        # Tampoco se guarda el email que manda el cliente: el envio de correos lo
+        # usaba, asi que servia para que el servidor le escribiera a cualquiera.
+        #
+        # Para que vuelva a haber un nivel VIP hace falta que el backend
         # verifique el token de Firebase del usuario; hasta entonces, cerrado.
         "vip": False,
-        "email": req.email or "",
+        "email": "",
         "is_admin": False,
     }
     _save_push_registry()   # persiste en Firestore
-    return {"ok": True, "registered_users": len(_push_registry)}
+    return {"ok": True}
 
 
 class VipToggleRequest(BaseModel):
@@ -1383,7 +1386,8 @@ async def signals_list(user_id: Optional[str] = None, email: Optional[str] = Non
     rec = _push_registry.get(user_id or "")
     is_vip = bool(rec and (rec.get("vip") or rec.get("is_admin")))
     if not is_vip:
-        return {"vip": False, "count": len(_signals_history), "signals": []}
+        return {"vip": False, "signals": []}
+    limit = max(1, min(int(limit), 50))
     return {"vip": True, "count": len(_signals_history), "signals": _signals_history[:limit]}
 
 

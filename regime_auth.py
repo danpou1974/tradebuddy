@@ -100,7 +100,7 @@ def generate_key() -> str:
 
 
 # ─── Rate limit con ventana deslizante ───────────────────────────────────────
-def ip_confiable(encabezado_reenviado, ip_directa):
+def ip_confiable(encabezado_reenviado, ip_directa, ip_segun_cloudflare=None):
     """Cual de las IP de un pedido proxeado es la que NO controla el cliente.
 
     Detras de un proxy (Render), la IP que el servidor ve directamente es la del
@@ -109,12 +109,23 @@ def ip_confiable(encabezado_reenviado, ip_directa):
     de apagado: un atacante con una sola IP agota la cuota y el resto de los
     usuarios recibe 429.
 
+    Primero, CF-Connecting-IP. Render tiene Cloudflare adelante, que pone ahi la
+    IP real y no deja que la elija el cliente: probado el 2026-12-28 contra el
+    servidor en vivo, un pedido con ese encabezado inventado recibe un 403 de
+    Cloudflare y no llega.
+
+    Si no esta (en local, o si algun dia cambia el proxy), X-Forwarded-For. En
+    Render NO alcanza solo: su proxy agrega una IP propia al final, asi que el
+    ultimo elemento puede ser el de un proxy que comparten muchos usuarios.
+
     Se toma el ULTIMO elemento de X-Forwarded-For a proposito. Cada proxy AGREGA
     al final la IP que efectivamente vio. Si el cliente manda un encabezado
     inventado, queda adelante y la IP real detras; tomar el primero dejaria que
     cualquiera se invente una IP por pedido y evada el limite por completo. El
     ultimo es el unico valor que el cliente no puede elegir.
     """
+    if ip_segun_cloudflare and ip_segun_cloudflare.strip():
+        return ip_segun_cloudflare.strip()
     if encabezado_reenviado:
         partes = [p.strip() for p in encabezado_reenviado.split(",") if p.strip()]
         if partes:

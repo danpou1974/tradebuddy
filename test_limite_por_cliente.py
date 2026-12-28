@@ -39,14 +39,15 @@ import api_server  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
 
-def pedido(reenviado=None, directa='10.0.0.1'):
+def pedido(reenviado=None, directa='10.0.0.1', cloudflare=None):
     """Un request como el que llega detras del proxy de Render.
 
     `directa` es la IP del proxy, igual para todos: es justo la que NO hay que
     usar como clave.
     """
     return types.SimpleNamespace(
-        headers={'x-forwarded-for': reenviado} if reenviado else {},
+        headers={k: v for k, v in (('x-forwarded-for', reenviado),
+                                   ('cf-connecting-ip', cloudflare)) if v},
         client=types.SimpleNamespace(host=directa),
         url=types.SimpleNamespace(path='/api/alerts/sync'),
     )
@@ -76,6 +77,16 @@ class ElLimiteEsPorCliente(unittest.TestCase):
         except HTTPException:
             self.fail('el limite es un balde compartido: Beto recibe 429 por lo '
                       'que hizo Ana, y asi la app le anda mal a todo el mundo')
+
+    def test_ni_siquiera_si_el_ultimo_salto_es_el_mismo_borde_de_cloudflare(self):
+        # Como llega de verdad en Render: el ultimo elemento es un proxy.
+        ana = pedido('203.0.113.9, 172.68.0.1', cloudflare='203.0.113.9')
+        beto = pedido('198.51.100.7, 172.68.0.1', cloudflare='198.51.100.7')
+        for _ in range(5):
+            api_server._limit_write(ana, 'prueba', 5)
+        with self.assertRaises(HTTPException):
+            api_server._limit_write(ana, 'prueba', 5)
+        api_server._limit_write(beto, 'prueba', 5)   # no debe lanzar
 
     def test_el_limite_de_una_ruta_no_afecta_a_otra(self):
         # La clave lleva el nombre de la ruta: agotar la cuota de sincronizar

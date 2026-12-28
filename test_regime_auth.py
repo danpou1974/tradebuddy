@@ -273,6 +273,18 @@ class IPDetrasDelProxy(unittest.TestCase):
         b = ip_confiable("203.0.113.9", "10.0.0.1")
         self.assertNotEqual(a, b)
 
+    def test_en_render_manda_la_ip_que_puso_cloudflare(self):
+        # Dos personas distintas por el mismo borde de Cloudflare: el ultimo
+        # elemento es el mismo proxy para las dos. Sin mirar CF-Connecting-IP
+        # comparten balde, y una agota la cuota de la otra.
+        proxy = "172.68.0.1"
+        a = ip_confiable("198.51.100.7, " + proxy, "10.0.0.1", "198.51.100.7")
+        b = ip_confiable("203.0.113.9, " + proxy, "10.0.0.1", " 203.0.113.9 ")
+        self.assertEqual((a, b), ("198.51.100.7", "203.0.113.9"))
+
+    def test_un_encabezado_de_cloudflare_vacio_no_cuenta(self):
+        self.assertEqual(ip_confiable("203.0.113.9", "10.0.0.1", " "), "203.0.113.9")
+
     def test_tolera_espacios_y_elementos_vacios(self):
         self.assertEqual(
             ip_confiable(" 1.2.3.4 , , 203.0.113.9 , ", "10.0.0.1"),
