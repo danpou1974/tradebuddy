@@ -108,6 +108,75 @@ app.add_middleware(
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")  # llama-3.3-70b-versatile fue deprecado por Groq (2026)
+# Si el principal esta al tope, caido o contesta vacio, se prueba con este. En
+# Groq el cupo es por modelo, asi que un 429 de uno no arrastra al otro.
+MODEL_RESPALDO = os.environ.get("GROQ_MODEL_RESPALDO", "openai/gpt-oss-20b")
+
+# plan -> (palabras que se le piden, tokens que se le permiten).
+#
+# Los modelos gpt-oss RAZONAN antes de contestar y ese razonamiento sale del
+# mismo cupo. Con 180 tokens —lo que habia, pensado para el Llama anterior— el
+# modelo gastaba todo pensando y devolvia texto vacio: el 29/12/2026 fallaban
+# las 6 preguntas sugeridas de la app en el plan gratis, y a Trader le llegaban
+# cortadas a mitad de frase. Por eso el cupo es varias veces lo que ocupa el
+# texto: el largo lo gobiernan las palabras, el cupo solo tiene que alcanzar.
+#
+# "pro" tiene renglon propio porque antes caia en el del plan gratis: pagaba y
+# recibia las mismas respuestas, con la sugerencia de pasarse a un plan pago.
+LARGO_CHAT = {
+    "starter": (100, 900),
+    "pro": (160, 1100),
+    "trader": (250, 1500),
+    "elite": (250, 1500),
+}
+
+
+def largo_chat(plan):
+    return LARGO_CHAT.get(plan) or LARGO_CHAT["starter"]
+
+
+def hasta_la_ultima_frase(texto):
+    """Si la respuesta se corto por el cupo, la deja en la ultima frase entera."""
+    cortes = [m.end() for m in re.finditer(r"[.!?…](?=\s|$)|[。！？؟]|\n(?=\n)", texto)]
+    return texto[:cortes[-1]].rstrip() if cortes and cortes[-1] > len(texto) * 0.4 else texto.rstrip()
+
+
+async def pedir_a_groq(messages, max_tokens):
+    """El texto de la respuesta, o None si ninguno de los dos modelos contesto."""
+    async with httpx.AsyncClient(timeout=20.0) as client:  # la app corta a los 45 s
+        for modelo in dict.fromkeys([MODEL, MODEL_RESPALDO]):
+            cuerpo = {
+                "model": modelo,
+                "messages": messages,
+                "temperature": 0.65,
+                "max_completion_tokens": max_tokens,
+                "top_p": 0.9,
+            }
+            if "gpt-oss" in modelo:  # otros modelos rechazan estos dos campos
+                cuerpo["reasoning_effort"] = "low"
+                cuerpo["include_reasoning"] = False
+            try:
+                resp = await client.post(
+                    GROQ_URL,
+                    headers={
+                        "Authorization": f"Bearer {GROQ_API_KEY}",
+                        "Content-Type": "application/json",
+                    },
+                    json=cuerpo,
+                )
+            except httpx.HTTPError as e:
+                print(f"[chat] {modelo}: {type(e).__name__}")
+                continue
+            if resp.status_code != 200:
+                # Al log y no al cliente: el texto de Groq trae el id de la organizacion.
+                print(f"[chat] {modelo}: {resp.status_code} {resp.text[:300]}")
+                continue
+            opcion = (resp.json().get("choices") or [{}])[0]
+            texto = ((opcion.get("message") or {}).get("content") or "").strip()
+            if texto:
+                return hasta_la_ultima_frase(texto) if opcion.get("finish_reason") == "length" else texto
+            print(f"[chat] {modelo}: respuesta vacia ({opcion.get('finish_reason')})")
+    return None
 
 # Stripe config — keys from environment variables
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "")
@@ -174,13 +243,16 @@ def build_system_prompt(market_data: List[MarketItem], user_lang: str, user_plan
     lang_instruction = lang_instructions.get(user_lang, "Respond in the same language as the user message.")
 
     # Límites de respuesta según plan
-    is_premium = user_plan in ("trader", "elite")
-    max_words = 250 if is_premium else 100
-    detail_level = (
-        "Puedes dar análisis detallados de hasta 250 palabras cuando sea relevante."
-        if is_premium else
-        "Responde en máximo 2-3 oraciones directas (≤100 palabras). Si el usuario necesita más profundidad, sugiérele que actualice a plan Trader o Elite."
-    )
+    max_words = largo_chat(user_plan)[0]
+    if user_plan in ("trader", "elite"):
+        detail_level = f"Puedes dar análisis detallados de hasta {max_words} palabras cuando sea relevante."
+    elif user_plan == "pro":
+        detail_level = f"Responde en 4-5 oraciones claras y concretas (≤{max_words} palabras)."
+    else:
+        detail_level = (
+            f"Responde en máximo 2-3 oraciones directas (≤{max_words} palabras). "
+            "Si el usuario necesita más profundidad, sugiérele que mejore su plan."
+        )
 
     market_context = ""
     if market_data:
@@ -388,30 +460,9 @@ async def chat(req: ChatRequest, request: Request):
     ]
 
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                GROQ_URL,
-                headers={
-                    "Authorization": f"Bearer {GROQ_API_KEY}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": MODEL,
-                    "messages": messages,
-                    "temperature": 0.65,
-                    "max_tokens": 400 if req.userPlan in ("trader", "elite") else 180,
-                    "top_p": 0.9,
-                },
-            )
-
-        if resp.status_code != 200:
-            raise HTTPException(status_code=resp.status_code, detail=f"Groq error: {resp.text}")
-
-        data = resp.json()
-        reply = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-
+        reply = await pedir_a_groq(messages, largo_chat(req.userPlan)[1])
         if not reply:
-            raise HTTPException(status_code=500, detail="Empty response from AI")
+            raise HTTPException(status_code=503, detail="AI temporarily unavailable")
 
         # Detecta el nombre del activo para el encabezado (p. ej. "Bitcoin", "ETH/USDT", "AAPL").
         # \b ancla el inicio de palabra y {2,14} cubre nombres largos como "Bitcoin"/"Ethereum"
