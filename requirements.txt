@@ -1,16 +1,21 @@
 # Versiones exactas: con ">=" cada despliegue podia traer una distinta y romper
-# el servidor sin que nadie hubiera tocado el codigo. Son las que Render resolvia
-# el 30/12/2026, sacadas con pip para Python 3.11 en Linux.
+# el servidor sin que nadie hubiera tocado el codigo. Son las que pip resolvia el
+# 30/12/2026 en Linux. Donde Python 3.10 no llega a la ultima, va la suya.
 numpy==1.26.4
-scipy==1.17.1
-pandas==3.0.6
-scikit-learn==1.9.1
+scipy==1.17.1; python_version >= "3.11"
+scipy==1.15.3; python_version < "3.11"
+pandas==3.0.6; python_version >= "3.11"
+pandas==2.3.3; python_version < "3.11"
+scikit-learn==1.9.1; python_version >= "3.11"
+scikit-learn==1.7.2; python_version < "3.11"
 joblib==1.6.0
 hmmlearn==0.3.3
 yfinance==1.9.0
 requests==2.34.2
-fastapi==0.170.4
-uvicorn==0.58.0
+fastapi==0.170.4; python_version >= "3.11"
+fastapi==0.162.5; python_version < "3.11"
+uvicorn==0.58.0; python_version >= "3.11"
+uvicorn==0.54.0; python_version < "3.11"
 httpx==0.28.1
 pydantic==2.14.4
 firebase-admin==7.8.0
