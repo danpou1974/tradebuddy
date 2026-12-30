@@ -1,14 +1,16 @@
-numpy>=1.24,<2.0
-scipy>=1.10
-pandas>=2.0
-scikit-learn>=1.3
-joblib>=1.3
-hmmlearn>=0.3
-yfinance>=0.2.36
-requests>=2.31
-fastapi>=0.110
-uvicorn>=0.27
-httpx>=0.27
-pydantic>=2.0
-stripe>=8.0
-firebase-admin>=6.0
+# Versiones exactas: con ">=" cada despliegue podia traer una distinta y romper
+# el servidor sin que nadie hubiera tocado el codigo. Son las que Render resolvia
+# el 30/12/2026, sacadas con pip para Python 3.11 en Linux.
+numpy==1.26.4
+scipy==1.17.1
+pandas==3.0.6
+scikit-learn==1.9.1
+joblib==1.6.0
+hmmlearn==0.3.3
+yfinance==1.9.0
+requests==2.34.2
+fastapi==0.170.4
+uvicorn==0.58.0
+httpx==0.28.1
+pydantic==2.14.4
+firebase-admin==7.8.0

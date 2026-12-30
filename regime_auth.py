@@ -42,7 +42,7 @@ import time
 from typing import Dict, List, NamedTuple, Optional, Set
 
 # Cuotas por minuto.
-LIMIT_ANONYMOUS = 20    # lo que ya había: protege el entrenamiento del HMM
+LIMIT_ANONYMOUS = 60    # abrir la app pide seis monedas; entrenar ya va en fila de a uno
 LIMIT_KEYED = 120       # un cliente identificado puede pedir varios símbolos
 WINDOW_SEC = 60
 

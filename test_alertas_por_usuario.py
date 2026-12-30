@@ -29,12 +29,6 @@ import unittest
 
 sys.path.insert(0, '.')
 
-# stripe no esta instalado local; no se usa en nada de lo que se prueba aca.
-if 'stripe' not in sys.modules:
-    _m = types.ModuleType('stripe')
-    _m.__getattr__ = lambda k: types.SimpleNamespace()
-    sys.modules['stripe'] = _m
-
 import api_server  # noqa: E402
 
 # firebase_admin tampoco esta instalado local, asi que admin_firestore quedo sin
@@ -276,8 +270,6 @@ class ElEndpointDeBorradoLlamaALoQueCorresponde(BaseAlertas):
         )
 
     def test_el_endpoint_borra_el_documento_de_firestore(self):
-        import asyncio
-
         api_server._alerts_registry['ana'] = [self.alerta()]
         api_server._alert_tokens['ana'] = 'ExponentPushToken[ana]'
         api_server._save_alerts_de_usuario('ana')
@@ -290,9 +282,7 @@ class ElEndpointDeBorradoLlamaALoQueCorresponde(BaseAlertas):
         api_server._limit_write = lambda *a, **k: None
         api_server.exigir_identidad = lambda *a, **k: None
         try:
-            asyncio.get_event_loop_policy().new_event_loop().run_until_complete(
-                api_server.delete_user_data('ana', self._request_falso())
-            )
+            api_server.delete_user_data('ana', self._request_falso())
         finally:
             api_server._limit_write = limit_original
             api_server.exigir_identidad = ident_original

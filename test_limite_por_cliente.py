@@ -30,11 +30,6 @@ import unittest
 
 sys.path.insert(0, '.')
 
-if 'stripe' not in sys.modules:
-    _m = types.ModuleType('stripe')
-    _m.__getattr__ = lambda k: types.SimpleNamespace()
-    sys.modules['stripe'] = _m
-
 import api_server  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
@@ -57,7 +52,6 @@ class ElLimiteEsPorCliente(unittest.TestCase):
     def setUp(self):
         # Contadores limpios: si no, lo que corrio antes cuenta.
         api_server._write_limiter._buckets.clear()
-        api_server._chat_rate_limits.clear()
 
     def test_dos_clientes_detras_del_MISMO_proxy_no_comparten_cuota(self):
         # EL TEST QUE IMPORTA. Las dos personas llegan con la misma IP directa
@@ -117,15 +111,4 @@ class ElLimiteEsPorCliente(unittest.TestCase):
         with self.assertRaises(HTTPException):
             api_server._limit_write(pedido(None, '127.0.0.1'), 'prueba', 3)
 
-    def test_el_limite_del_chat_tambien_es_por_cliente(self):
-        # El chat tiene su propio contador, aparte del de escrituras, y le
-        # cuesta plata a Groq: conviene que no sea un balde compartido tampoco.
-        ana = api_server.ip_del_cliente(pedido('203.0.113.9'))
-        beto = api_server.ip_del_cliente(pedido('198.51.100.7'))
 
-        for _ in range(api_server._CHAT_RATE_LIMIT_PER_MIN):
-            self.assertTrue(api_server._allow_chat_request(ana))
-        self.assertFalse(api_server._allow_chat_request(ana))
-
-        self.assertTrue(api_server._allow_chat_request(beto),
-                        'el limite del chat es un balde compartido')
